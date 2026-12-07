@@ -13,8 +13,13 @@ fn dir(env: &str, fallback: PathBuf) -> PathBuf {
 }
 
 pub fn for_client(def: &ClientDef) -> ResourcePaths {
+    let detection = paths::detect(def);
+    for_detection(def, &detection)
+}
+
+pub fn for_detection(def: &ClientDef, detection: &paths::Detection) -> ResourcePaths {
     let home = paths::home();
-    let config = paths::detect(def).path;
+    let config = detection.path.clone();
     let parent = config.parent().map(PathBuf::from).unwrap_or_else(|| home.clone());
     let json_mcp = |path, keys| Some((path, ConfigFormat::Json, keys));
     match def.id {
@@ -45,13 +50,24 @@ pub fn for_client(def: &ClientDef) -> ResourcePaths {
         "cursor-cli" => ResourcePaths { prompt: None, skills: vec![home.join(".cursor/skills")], mcp: json_mcp(home.join(".cursor/mcp.json"), vec!["mcpServers"]),
             note: "支持用户级 Skill 与 MCP；Cursor 的全局规则未确认可安全修改的文件格式，暂不开放提示词写入。" },
         "dsh" => {
-            let dsh_home = dir("DSH_HOME", home.join(".dsh"));
+            let dsh_home = super::super::dsh_paths::home_for(&config);
+            let mcp = (!detection.unsupported)
+                .then(|| detection.resource_path.clone())
+                .flatten()
+                .map(|path| (path, ConfigFormat::Yaml, Vec::new()));
             ResourcePaths { prompt: None, skills: vec![dsh_home.join("skills"), dir("DSH_AGENTS_HOME", home.join(".agents")).join("skills")],
-                mcp: None, note: "管理 DSH 的用户级 Skill（DSH_HOME/skills 与 ~/.agents/skills）；提示词按项目 AGENTS.md 读取，MCP 在 profile 的插件配置里，本页不写入。" }
+                mcp,
+                note: "DSH 的 Skill 使用共享用户目录；MCP 写入所选运行方式的插件配置，保留其他内容。多套配置请先在 Agent 页选择目标。" }
         }
         "kimi-code" => ResourcePaths { prompt: None, skills: vec![home.join(".kimi/skills"), home.join(".config/agents/skills")],
             mcp: json_mcp(dir("KIMI_SHARE_DIR", home.join(".kimi")).join("mcp.json"), vec!["mcpServers"]),
             note: "支持 Kimi 用户级 Skill 与 MCP；Skill 路径独立于 KIMI_SHARE_DIR，项目 AGENTS.md 不在此页修改。" },
+        "vscode-copilot" => ResourcePaths {
+            prompt: None,
+            skills: vec![home.join(".copilot").join("skills"), home.join(".agents").join("skills")],
+            mcp: Some((parent.join("mcp.json"), ConfigFormat::Jsonc, vec!["servers"])),
+            note: "支持 VS Code Copilot 用户级 Skill（~/.copilot/skills 与 ~/.agents/skills）与用户级 mcp.json；自定义指令为多文件目录，暂不在此页修改。",
+        },
         _ => ResourcePaths { prompt: None, skills: Vec::new(), mcp: None,
             note: "这个客户端的用户级资源路径与写入格式尚未完成核实，暂不修改；模型配置仍可正常管理。" },
     }

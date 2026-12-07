@@ -32,6 +32,7 @@ use std::collections::HashSet;
 use axum::extract::Request;
 
 use crate::server::core::api_keys::ApiKeyEntry;
+use crate::server::core::key_usage::KeyUsageLimit;
 
 /// 本次请求命中的 Key 所带来的限制（**已归一**：空列表 = 不限制）。
 ///
@@ -45,6 +46,15 @@ pub struct KeyScope {
     allowed_providers: HashSet<String>,
     /// 允许的对外模型名（小写），空集合 = 不限制
     allowed_models: HashSet<String>,
+    /// 命中的 Key id / 名称（仅用于用量限额核对与提示）
+    key_id: Option<String>,
+    key_name: Option<String>,
+    /// 用量限制配置（`None` = 不限制）
+    usage_limit: Option<KeyUsageLimit>,
+    /// 最大并发请求数限制（`None` = 不限制）
+    max_concurrent: Option<u32>,
+    account_id: Option<String>,
+    require_account: bool,
 }
 
 impl KeyScope {
@@ -53,6 +63,12 @@ impl KeyScope {
         Self {
             allowed_providers: normalize(&entry.allowed_providers),
             allowed_models: normalize(&entry.allowed_models),
+            key_id: (!entry.id.is_empty()).then(|| entry.id.clone()),
+            key_name: (!entry.name.is_empty()).then(|| entry.name.clone()),
+            usage_limit: entry.usage_limit.clone().filter(KeyUsageLimit::is_active),
+            max_concurrent: entry.max_concurrent.filter(|v| *v > 0),
+            account_id: None,
+            require_account: false,
         }
     }
 
@@ -71,6 +87,12 @@ impl KeyScope {
         Self {
             allowed_providers,
             allowed_models: HashSet::new(),
+            key_id: None,
+            key_name: None,
+            usage_limit: None,
+            max_concurrent: None,
+            account_id: None,
+            require_account: false,
         }
     }
 
@@ -80,7 +102,35 @@ impl KeyScope {
         }
         let mut scope = Self::provider_only(provider);
         scope.allowed_models = self.allowed_models.clone();
+        scope.key_id = self.key_id.clone();
+        scope.key_name = self.key_name.clone();
+        scope.usage_limit = self.usage_limit.clone();
+        scope.max_concurrent = self.max_concurrent;
         Some(scope)
+    }
+
+    pub fn restrict_image_target(&self, provider: &str, account: &str) -> Option<Self> {
+        if provider.trim().is_empty() || !self.allows_provider(provider) {
+            return None;
+        }
+        let mut scope = self.clone();
+        scope.allowed_providers = HashSet::from([normalize_one(provider)]);
+        scope.require_account = true;
+        if !account.is_empty() {
+            if scope.account_id.as_deref().is_some_and(|id| id != account) {
+                return None;
+            }
+            scope.account_id = Some(account.to_string());
+        }
+        Some(scope)
+    }
+
+    pub fn requires_account(&self) -> bool {
+        self.require_account
+    }
+
+    pub fn account_id(&self) -> Option<&str> {
+        self.account_id.as_deref()
     }
 
     /// 是否限制提供商（界面上「有没有勾」的判据，也用于日志措辞）
@@ -91,6 +141,40 @@ impl KeyScope {
     /// 是否限制模型
     pub fn restricts_models(&self) -> bool {
         !self.allowed_models.is_empty()
+    }
+
+    /// 是否设置了用量限制
+    pub fn restricts_usage(&self) -> bool {
+        self.usage_limit.as_ref().is_some_and(KeyUsageLimit::is_active)
+    }
+
+    /// 是否设置了并发上限
+    pub fn restricts_concurrency(&self) -> bool {
+        self.max_concurrent.is_some_and(|v| v > 0)
+    }
+
+    /// 是否为受限 Key（任一维度受限，均不允许用于无管理员会话的管理面访问）
+    pub fn is_restricted(&self) -> bool {
+        self.restricts_providers()
+            || self.restricts_models()
+            || self.restricts_usage()
+            || self.restricts_concurrency()
+    }
+
+    pub fn key_id(&self) -> Option<&str> {
+        self.key_id.as_deref()
+    }
+
+    pub fn key_name(&self) -> Option<&str> {
+        self.key_name.as_deref()
+    }
+
+    pub fn usage_limit(&self) -> Option<&KeyUsageLimit> {
+        self.usage_limit.as_ref().filter(|limit| limit.is_active())
+    }
+
+    pub fn max_concurrent(&self) -> Option<u32> {
+        self.max_concurrent.filter(|v| *v > 0)
     }
 
     /// 允许请求 `model`（**对外模型名**，含映射 alias）？
@@ -114,6 +198,11 @@ impl KeyScope {
     /// 启停门禁不适用于这一跳。
     pub fn allowed_provider_ids(&self) -> Vec<String> {
         sorted(&self.allowed_providers)
+    }
+
+    pub(crate) fn cache_identity(&self) -> String {
+        serde_json::json!({ "providers": sorted(&self.allowed_providers), "models": sorted(&self.allowed_models),
+            "account": self.account_id, "requireAccount": self.require_account }).to_string()
     }
 
     /// 白名单的可读摘要（日志与错误文案用；空 = `不限制`）

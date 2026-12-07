@@ -1,8 +1,8 @@
-//! 命名代理池：手动地址与 Clash Verge 端点按 `{source:'pool', proxyId}` 引用。
+//! 命名代理池：手动地址与 EasyClash 端点按 `{source:'pool', proxyId}` 引用。
 //! 条目与最近一次测试结果存于 kv 的 `proxyPool` 保留键。
 //! 旧订阅镜像只保留原始记录，不再列出、解析或参与轮询。
 
-use std::sync::OnceLock;
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use serde_json::{json, Value};
 
@@ -11,18 +11,23 @@ use crate::server::db::Db;
 use crate::server::logging;
 
 pub mod usage;
+mod import;
 
 pub const KV_KEY: &str = "proxyPool";
-pub const RETIRED_HINT: &str = "代理订阅与内置代理内核功能已下线，请在「网络代理」页添加 HTTP / SOCKS5 地址或同步 Clash Verge，并重新选择代理";
+pub const RETIRED_HINT: &str = "代理订阅与内置代理内核功能已下线，请在「网络代理」页添加 HTTP / SOCKS5 地址或同步 EasyClash，并重新选择代理";
 
-const CLASH_READONLY_HINT: &str = "该代理来自 Clash Verge 同步，请到 Clash Verge 中修改名称或端口；本页可启停和测试";
+const CLASH_READONLY_HINT: &str = "该代理来自 EasyClash 同步，请到 EasyClash 中修改名称或端口；本页可启停和测试";
+const CLASH_SYNCING_REMOVE_HINT: &str = "该代理正在与 EasyClash 同步，不能删除（请到 EasyClash 里删；也可在本页关闭启用）";
 
 const MAX_NAME_LENGTH: usize = 60;
-const MAX_HOST_LENGTH: usize = 255;
-const MAX_USER_LENGTH: usize = 200;
 const MAX_LABEL_LENGTH: usize = 100;
 
 static DB: OnceLock<Option<Db>> = OnceLock::new();
+static MUTATIONS: Mutex<()> = Mutex::new(());
+
+fn mutation_lock() -> MutexGuard<'static, ()> {
+    MUTATIONS.lock().unwrap_or_else(|error| error.into_inner())
+}
 
 pub fn install(db: Option<Db>) {
     let _ = DB.set(db);
@@ -67,6 +72,7 @@ pub(crate) fn raw_items() -> Vec<Value> {
 }
 
 fn write_items(items: &[Value]) -> Result<(), String> {
+    let _usage_guard = crate::server::core::usage_query::config::lock();
     let db = database()?;
     let text = serde_json::to_string(&json!({ "items": items }))
         .map_err(|error| format!("编码代理池失败: {error}"))?;
@@ -82,6 +88,7 @@ fn write_items(items: &[Value]) -> Result<(), String> {
         })
         .ok_or_else(|| "代理池数据库不可用".to_string())?;
     written?;
+    crate::server::core::panel_events::notify(crate::server::core::panel_events::Change::Proxies);
     crate::server::core::cloud_sync::auto_sync::notify_change();
     Ok(())
 }
@@ -114,7 +121,7 @@ fn normalize_item(input: &Value, existing: Option<&Value>) -> Result<Value, Stri
         return Err("代理条目必须是对象".to_string());
     };
     if is_clash(input) {
-        return Err("Clash Verge 出口由「同步 Clash Verge」自动导入，不能手工新建".to_string());
+        return Err("EasyClash 出口由「同步 EasyClash」自动导入，不能手工新建".to_string());
     }
     if !is_manual(input) {
         return Err(RETIRED_HINT.to_string());
@@ -128,10 +135,10 @@ fn normalize_item(input: &Value, existing: Option<&Value>) -> Result<Value, Stri
     if protocol != "http" && protocol != "socks5" {
         return Err("代理协议只支持 http 或 socks5".to_string());
     }
-    let host = clean_string(object.get("host"), MAX_HOST_LENGTH);
-    if host.is_empty() {
-        return Err("请填写代理主机地址".to_string());
-    }
+    let host = crate::server::core::proxies::normalize_host(object.get("host").and_then(Value::as_str).unwrap_or(""))?;
+    let non_direct = crate::server::core::proxies::normalize_non_direct(
+        object.get("nonDirect").or_else(|| existing.and_then(|item| item.get("nonDirect"))),
+    )?;
     let Some(port) = valid_port(object.get("port")) else {
         return Err("代理端口必须是 1-65535 的整数".to_string());
     };
@@ -155,8 +162,9 @@ fn normalize_item(input: &Value, existing: Option<&Value>) -> Result<Value, Stri
         "protocol": protocol,
         "host": host,
         "port": port,
-        "username": clean_string(object.get("username"), MAX_USER_LENGTH),
-        "password": clean_string(object.get("password"), MAX_USER_LENGTH),
+        "username": crate::server::core::proxies::normalize_credential(object.get("username"))?,
+        "password": crate::server::core::proxies::normalize_credential(object.get("password"))?,
+        "nonDirect": non_direct,
         "createdAt": created_at,
         "updatedAt": now,
         "lastTest": last_test,
@@ -195,6 +203,7 @@ pub fn resolve_item(item: &Value) -> Option<ProxyResolution> {
         "port": item.get("port").cloned().unwrap_or(Value::Null),
         "username": text_of(item, "username"),
         "password": text_of(item, "password"),
+        "nonDirect": item.get("nonDirect").cloned().unwrap_or(Value::Bool(false)),
     })))
 }
 
@@ -236,7 +245,17 @@ fn resolve_entry(
     }
 }
 
-fn describe_item(item: &Value) -> Value {
+fn is_deletable_with(
+    item: &Value,
+    snapshot: &crate::server::core::clash::ClashSnapshot,
+) -> bool {
+    !is_clash(item) || !snapshot.contains_listener(&text_of(item, "listenerUid"))
+}
+
+fn describe_item_with(
+    item: &Value,
+    snapshot: &crate::server::core::clash::ClashSnapshot,
+) -> Value {
     let (resolved, resolve_error) = match resolve_item(item) {
         Some(ProxyResolution::Resolved(proxy)) => (
             json!({ "protocol": proxy.protocol, "host": proxy.host, "port": proxy.port_json(), "label": proxy.label }),
@@ -252,12 +271,14 @@ fn describe_item(item: &Value) -> Value {
         "enabled": is_enabled(item),
         "sourceEnabled": !matches!(item.get("enabled"), Some(Value::Bool(false))),
         "localDisabled": matches!(item.get("localDisabled"), Some(Value::Bool(true))),
+        "deletable": is_deletable_with(item, snapshot),
         "listenerUid": text_of(item, "listenerUid"),
         "protocol": text_of(item, "protocol"),
         "host": text_of(item, "host"),
         "port": item.get("port").cloned().unwrap_or(Value::Null),
         "username": text_of(item, "username"),
         "password": text_of(item, "password"),
+        "nonDirect": item.get("nonDirect").and_then(Value::as_bool).unwrap_or(false),
         "createdAt": item.get("createdAt").cloned().unwrap_or(Value::from(0)),
         "updatedAt": item.get("updatedAt").cloned().unwrap_or(Value::from(0)),
         "lastTest": item.get("lastTest").cloned().unwrap_or(Value::Null),
@@ -267,7 +288,11 @@ fn describe_item(item: &Value) -> Value {
 }
 
 pub fn list() -> Vec<Value> {
-    raw_items().iter().map(describe_item).collect()
+    let snapshot = crate::server::core::clash::clash_snapshot();
+    raw_items()
+        .iter()
+        .map(|item| describe_item_with(item, &snapshot))
+        .collect()
 }
 
 fn find_raw(id: &str) -> Result<Value, String> {
@@ -276,16 +301,22 @@ fn find_raw(id: &str) -> Result<Value, String> {
         .ok_or_else(|| format!("代理「{id}」不存在或已被删除"))
 }
 
-pub fn create(input: &Value) -> Result<Vec<Value>, String> {
+pub fn create_batch(input: &Value) -> Result<Value, String> {
+    import::create(input)
+}
+
+pub fn create(input: &Value) -> Result<(), String> {
+    let _guard = mutation_lock();
     let item = normalize_item(input, None)?;
     let mut items = read_items();
     items.insert(0, item.clone());
     write_items(&items)?;
     logging::log("[Proxies]", &format!("✅ 新增代理「{}」", text_of(&item, "name")));
-    Ok(list())
+    Ok(())
 }
 
-pub fn update(input: &Value) -> Result<Vec<Value>, String> {
+pub fn update(input: &Value) -> Result<(), String> {
+    let _guard = mutation_lock();
     let id = clean_string(input.get("id"), MAX_LABEL_LENGTH);
     if id.is_empty() {
         return Err("缺少代理 id".to_string());
@@ -296,7 +327,7 @@ pub fn update(input: &Value) -> Result<Vec<Value>, String> {
     items[index] = next.clone();
     write_items(&items)?;
     logging::log("[Proxies]", &format!("✅ 更新代理「{}」", text_of(&next, "name")));
-    Ok(list())
+    Ok(())
 }
 
 fn writable_index(items: &[Value], id: &str) -> Result<usize, String> {
@@ -327,13 +358,14 @@ pub struct EnabledChange {
     pub enabled: bool,
 }
 
-pub fn set_enabled(id: &str, enabled: bool) -> Result<(Vec<Value>, EnabledChange), String> {
+pub fn set_enabled(id: &str, enabled: bool) -> Result<EnabledChange, String> {
+    let _guard = mutation_lock();
     let mut items = read_items();
     let index = supported_index(&items, id)?;
     let name = display_name(&items[index], id);
     let clash = is_clash(&items[index]);
     if clash && enabled && matches!(items[index].get("enabled"), Some(Value::Bool(false))) {
-        return Err("这条在 Clash Verge 里是停用的，请到 Clash Verge 里打开它".to_string());
+        return Err("这条在 EasyClash 里是停用的，请到 EasyClash 里打开它".to_string());
     }
     let Some(object) = items[index].as_object_mut() else {
         return Err("代理条目形状异常".to_string());
@@ -350,17 +382,31 @@ pub fn set_enabled(id: &str, enabled: bool) -> Result<(Vec<Value>, EnabledChange
     object.insert("updatedAt".to_string(), Value::from(logging::now_ms()));
     write_items(&items)?;
     logging::log("[Proxies]", &format!("{}代理「{name}」", if enabled { "✅ 启用" } else { "⏸️ 禁用" }));
-    Ok((list(), EnabledChange { name, enabled }))
+    Ok(EnabledChange { name, enabled })
 }
 
-pub fn remove(id: &str) -> Result<(Vec<Value>, String), String> {
+fn removable_index_with(
+    items: &[Value],
+    id: &str,
+    snapshot: &crate::server::core::clash::ClashSnapshot,
+) -> Result<usize, String> {
+    let index = supported_index(items, id)?;
+    if is_clash(&items[index]) && !is_deletable_with(&items[index], snapshot) {
+        return Err(CLASH_SYNCING_REMOVE_HINT.to_string());
+    }
+    Ok(index)
+}
+
+pub fn remove(id: &str) -> Result<String, String> {
+    let snapshot = crate::server::core::clash::clash_snapshot_with(true);
+    let _guard = mutation_lock();
     let mut items = read_items();
-    let index = writable_index(&items, id)?;
+    let index = removable_index_with(&items, id, &snapshot)?;
     let removed = items.remove(index);
     write_items(&items)?;
     let name = text_of(&removed, "name");
     logging::log("[Proxies]", &format!("🗑️ 删除代理「{name}」"));
-    Ok((list(), name))
+    Ok(name)
 }
 
 pub struct ClashSyncReport {
@@ -381,13 +427,14 @@ pub fn sync_clash(force: bool) -> ClashSyncReport {
     if snapshot.mixed_port.is_some() {
         targets.push((
             crate::server::core::clash::CLASH_MIXED_UID.to_string(),
-            "Clash 混合端口（按规则分流）".to_string(),
+            crate::server::core::clash::CLASH_MIXED_NAME.to_string(),
             true,
         ));
     }
     for listener in snapshot.listeners {
         targets.push((listener.uid, listener.name, listener.enabled));
     }
+    let _guard = mutation_lock();
     let mut items = read_items();
     let mut changes = 0;
     let now = logging::now_ms();
@@ -430,7 +477,7 @@ pub fn sync_clash(force: bool) -> ClashSyncReport {
         if let Err(error) = write_items(&items) {
             return ClashSyncReport { changes: 0, error: Some(error) };
         }
-        logging::log("[Proxies]", &format!("🔄 已同步 Clash Verge 出口（{changes} 项变更）"));
+        logging::log("[Proxies]", &format!("🔄 已同步 EasyClash 出口（{changes} 项变更）"));
     }
     ClashSyncReport { changes, error: None }
 }
@@ -442,7 +489,8 @@ pub struct TestOutcome {
     pub error: Option<String>,
 }
 
-pub fn record_test(id: &str, result: &TestOutcome) -> Result<Vec<Value>, String> {
+pub fn record_test(id: &str, result: &TestOutcome) -> Result<(), String> {
+    let _guard = mutation_lock();
     let mut items = read_items();
     let index = supported_index(&items, id)?;
     let Some(object) = items[index].as_object_mut() else {
@@ -456,5 +504,90 @@ pub fn record_test(id: &str, result: &TestOutcome) -> Result<Vec<Value>, String>
         "error": result.error,
     }));
     write_items(&items)?;
-    Ok(list())
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::core::clash::{ClashListener, ClashSnapshot, CLASH_MIXED_UID, CLASH_UNAVAILABLE};
+
+    fn clash_snapshot(available: bool, mixed_port: Option<u16>, listeners: Vec<ClashListener>) -> ClashSnapshot {
+        ClashSnapshot {
+            available,
+            dir: available.then(|| "/tmp/easyclash".to_string()),
+            mixed_port,
+            socks_port: None,
+            http_port: None,
+            listeners,
+            current_profile_uid: None,
+            error: (!available).then(|| CLASH_UNAVAILABLE.to_string()),
+        }
+    }
+
+    fn manual_item(id: &str) -> Value {
+        json!({
+            "id": id,
+            "name": "Manual",
+            "source": "manual",
+            "protocol": "http",
+            "host": "127.0.0.1",
+            "port": 7890,
+            "enabled": true,
+        })
+    }
+
+    fn clash_item(id: &str, uid: &str, enabled: bool) -> Value {
+        json!({
+            "id": id,
+            "name": format!("Clash-{uid}"),
+            "source": "clash",
+            "listenerUid": uid,
+            "enabled": enabled,
+        })
+    }
+
+    #[test]
+    fn removable_index_allows_detached_clash_and_blocks_live_sync() {
+        let items = vec![
+            manual_item("px_manual"),
+            clash_item("px_mixed", CLASH_MIXED_UID, true),
+            clash_item("px_node_off", "node-off", false),
+            clash_item("px_node_gone", "node-gone", true),
+        ];
+
+        let unavailable = clash_snapshot(false, None, Vec::new());
+        assert_eq!(removable_index_with(&items, "px_manual", &unavailable), Ok(0));
+        assert_eq!(removable_index_with(&items, "px_mixed", &unavailable), Ok(1));
+        assert_eq!(removable_index_with(&items, "px_node_off", &unavailable), Ok(2));
+        assert_eq!(describe_item_with(&items[1], &unavailable)["deletable"], json!(true));
+
+        let available_no_mixed = clash_snapshot(
+            true,
+            None,
+            vec![ClashListener {
+                uid: "node-off".to_string(),
+                name: "node-off".to_string(),
+                proxy: "node-off".to_string(),
+                port: 18001,
+                profile_uid: None,
+                enabled: false,
+            }],
+        );
+        assert_eq!(removable_index_with(&items, "px_mixed", &available_no_mixed), Ok(1));
+        assert_eq!(removable_index_with(&items, "px_node_gone", &available_no_mixed), Ok(3));
+        assert_eq!(
+            removable_index_with(&items, "px_node_off", &available_no_mixed),
+            Err(CLASH_SYNCING_REMOVE_HINT.to_string())
+        );
+        assert_eq!(describe_item_with(&items[1], &available_no_mixed)["deletable"], json!(true));
+        assert_eq!(describe_item_with(&items[2], &available_no_mixed)["deletable"], json!(false));
+
+        let available_with_mixed = clash_snapshot(true, Some(7890), Vec::new());
+        assert_eq!(
+            removable_index_with(&items, "px_mixed", &available_with_mixed),
+            Err(CLASH_SYNCING_REMOVE_HINT.to_string())
+        );
+        assert_eq!(describe_item_with(&items[1], &available_with_mixed)["deletable"], json!(false));
+    }
 }

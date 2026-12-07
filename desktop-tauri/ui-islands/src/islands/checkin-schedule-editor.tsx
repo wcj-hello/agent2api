@@ -1,7 +1,7 @@
 import * as React from 'react'
 import {
   Badge, Button, Checkbox, Dialog, DialogBody, DialogContent, DialogFooter, DialogHeader,
-  DialogTitle, Input, Label,
+  DialogTitle, Input, Label, SearchInput,
 } from '@ui'
 import { t } from '../i18n'
 import { patch, saveScheduleEntry, store } from './checkin-store'
@@ -88,8 +88,14 @@ function ScheduleEditorForm({ entry, options, defaultRetryTime, onClose }: {
             <span>{t('已选 {n} / {total} 个平台', { n: providers.length, total: options.length })}</span>
           </div>
           <div className='ck-schedule-picker-tools'>
-            <Input type='search' value={search} disabled={store.saving} placeholder={t('搜索平台')}
-              aria-label={t('搜索签到平台')} onChange={event => setSearch(event.currentTarget.value)} />
+            <SearchInput
+              className='min-w-0 flex-1'
+              value={search}
+              disabled={store.saving}
+              placeholder={t('搜索平台')}
+              aria-label={t('搜索签到平台')}
+              onValueChange={setSearch}
+            />
             <Button variant='link' size='xs' disabled={store.saving}
               onClick={() => setProviders(options.map(item => item.id))}>{t('全选')}</Button>
             <Button variant='ghost' size='xs' disabled={store.saving}
@@ -113,7 +119,10 @@ function ScheduleEditorForm({ entry, options, defaultRetryTime, onClose }: {
                   <Input type='time' value={override || effectiveScheduleTime(time, providerTimes, option)}
                     disabled={!checked || store.saving} className='w-[108px] font-mono tabular-nums'
                     aria-label={t('{name}签到时间', { name: t(option.label) })}
-                    onChange={event => setProviderTimes(previous => ({ ...previous, [option.id]: event.currentTarget.value }))} />
+                    onChange={event => {
+                      const value = event.currentTarget.value
+                      setProviderTimes(previous => ({ ...previous, [option.id]: value }))
+                    }} />
                   <small className='font-mono tabular-nums'>{checkinRangeText(
                     effectiveScheduleTime(time, providerTimes, option),
                     providerCheckinEnd(effectiveScheduleTime(time, providerTimes, option), time, timeEnd),

@@ -114,6 +114,45 @@ pub fn advertised_model_ids(store: &AccountStore) -> Vec<String> {
     super::validation_snapshot(store).models.clone()
 }
 
+/// 所有活跃提供商与已配置映射指向的上游模型真名列表（去重排序，供提示词「上游模型」条件联想）。
+pub fn upstream_model_ids(store: &AccountStore) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut ids = Vec::new();
+    let mut push = |id: String| {
+        let trimmed = id.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_ascii_lowercase()) {
+            ids.push(trimmed.to_string());
+        }
+    };
+    for (_, manifest) in active_manifests(store) {
+        for item in manifest {
+            push(model_id(&item));
+        }
+    }
+    for (_, items) in super::super::custom::catalog_providers(store) {
+        for item in items {
+            push(model_id(&item));
+        }
+    }
+    for mapping in &model_rules::shared().mappings {
+        if mapping.enabled {
+            push(mapping.target.clone());
+        }
+    }
+    for provider in crate::server::core::custom_providers::list() {
+        for item in provider.get("models").and_then(Value::as_array).into_iter().flatten() {
+            push(model_id(item));
+        }
+        for mapping in provider.get("mappings").and_then(Value::as_array).into_iter().flatten() {
+            if let Some(target) = mapping.get("target").and_then(Value::as_str) {
+                push(target.to_string());
+            }
+        }
+    }
+    ids.sort_by_key(|name| name.to_ascii_lowercase());
+    ids
+}
+
 pub fn advertised_manifest_contains(store: &AccountStore, model: &str) -> bool {
     super::validation_snapshot(store).models.iter().any(|id| id.eq_ignore_ascii_case(model))
 }
@@ -165,6 +204,8 @@ pub fn models_by_provider(store: &AccountStore) -> Value {
 #[allow(clippy::too_many_arguments)]
 fn push_managed_model(
     rules: &model_rules::ModelRules,
+    pricing: &crate::server::core::model_pricing::ModelPricingSettings,
+    now_ms: i64,
     models: &mut Vec<Value>,
     mappings: &mut Vec<Value>,
     attached: &mut HashSet<usize>,
@@ -222,11 +263,18 @@ fn push_managed_model(
         "provider": provider, "providerLabel": super::super::label_of(provider),
         "source": source, "enabled": enabled, "aliases": aliases,
         "capabilities": capability::effective(&item),
+        "toolCallingMode": item.get("toolCallingMode"),
         "kind": if super::super::images::model_is_image(&item) { json!("image") }
+            else if super::super::embeddings::model_is_embedding(&item) { json!("embedding") }
+            else if super::super::rerank::model_is_rerank(&item) { json!("rerank") }
+            else if super::super::decisions::model_is_decision(&item) { json!("decision") }
             else { item.get("kind").cloned().unwrap_or(json!("chat")) },
         "output_modalities": item.get("output_modalities"),
         "supports_image_generation": super::super::images::provider_model_supports_generation(provider, &item),
         "supports_image_editing": super::super::images::provider_model_supports_editing(provider, &item),
+        "supports_embeddings": super::super::embeddings::model_is_embedding(&item),
+        "supports_rerank": super::super::rerank::model_is_rerank(&item),
+        "supports_decisions": super::super::decisions::model_is_decision(&item),
         "capOverrides": cap_overrides,
         // 每个能力键的**来源**（`upstream` / `modelsdev` / `user`，见
         // `core::model_meta` 的模块头）。管理页据它把「上游实测」「社区
@@ -244,6 +292,8 @@ fn push_managed_model(
         "reasoningFixedLevel": item.get("reasoningFixedLevel"),
         "reasoningBindingSupported": item.get("reasoningBindingSupported"),
         "reasoningSource": item.get("reasoningSource"),
+        "modelsDevCanonical": item.get("modelsDevCanonical"),
+        "modelsDevLevelsProvider": item.get("modelsDevLevelsProvider"),
         // 这一家的清单是什么时候拉到的（毫秒；0 = 从未成功拉过）。
         // 缓存恢复的清单与刚拉的清单**都是 `remote`**，时效只能靠这个
         // 时间戳说明（见 `providers::catalog_cache` 的模块头）。
@@ -260,6 +310,7 @@ fn push_managed_model(
         // 「这家没这个信息」和「这家说它不可见」是两件事。
         "upstreamStatus": item.get("upstreamStatus"),
         "visibility": item.get("visibility").cloned().unwrap_or(Value::Null),
+        "pricing": crate::server::core::model_pricing::model_manage_pricing_json(pricing, provider, &id, now_ms),
     }));
 }
 
@@ -313,6 +364,8 @@ pub fn manage_view(store: &AccountStore) -> Value {
     // 时就不列它 —— 页面上根本没有这一家（左栏也不会有它），把它名下的映射列出来
     // 只会多出一批用户在这儿无从下手的条目（要管那家得先去账号页把它加回来）。
     let mut managed_providers = HashSet::new();
+    let pricing = crate::server::core::model_pricing::settings();
+    let now_ms = crate::server::logging::now_ms();
     for (provider, mut manifest) in managed_manifests(store) {
         managed_providers.insert(provider.to_lowercase());
         manifest.sort_by_key(|item| !rules.default_enabled(&provider, &model_id(item)));
@@ -326,10 +379,11 @@ pub fn manage_view(store: &AccountStore) -> Value {
             "count": count,
             "source": if count == 0 { "none" } else { source },
             "refreshedAt": refreshed_at,
+            "settingsAvailable": crate::server::core::plugin_host::provider_settings::available(&provider),
         }));
         for item in manifest.iter().cloned() {
             push_managed_model(
-                &rules, &mut models, &mut mappings, &mut attached, &mut claimed,
+                &rules, &pricing, now_ms, &mut models, &mut mappings, &mut attached, &mut claimed,
                 &provider, source, refreshed_at, &manifest, item,
             );
         }
@@ -367,6 +421,7 @@ pub fn manage_view(store: &AccountStore) -> Value {
         // 时刻 + 条数）。它服务的是「这份档位/能力是什么时候的数据」这个问题 ——
         // 界面上那些档位来自哪一份、新不新，只能由这里回答。
         "modelsDev": model_meta::status(),
+        "pricingSettings": crate::server::core::model_pricing::settings_view(),
     })
 }
 
