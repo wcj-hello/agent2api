@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { compactRequestsDb, fetchStorageInfo, type StorageSummary } from '../core/api'
+import { compactRequestsDb, fetchGatewayConfig, fetchStorageInfo, saveGatewayConfig, type StorageSummary } from '../core/api'
 import { logout } from '../core/auth'
 import { probe } from '../core/client'
 import { formatBytes, formatNumber } from '../core/format'
@@ -64,6 +64,8 @@ export function SettingsView() {
   } = useStore()
   const currentLocale = rawLocale()
   const [loginNoAutoOpen, setLoginNoAutoOpen] = useLoginNoAutoOpen()
+  const [newAccountsDisabled, setNewAccountsDisabled] = useState(false)
+  const [newAccountsDisabledBusy, setNewAccountsDisabledBusy] = useState(false)
   const [langPickerOpen, setLangPickerOpen] = useState(false)
   const [storage, setStorage] = useState<StorageSummary | null>(null)
   const [compacting, setCompacting] = useState(false)
@@ -78,6 +80,33 @@ export function SettingsView() {
   const [updateErr, setUpdateErr] = useState('')
   const platform = nativePlatform()
   const selfUpdate = canSelfUpdate()
+
+  useEffect(() => {
+    if (!session) return
+    const controller = new AbortController()
+    fetchGatewayConfig(controller.signal)
+      .then(cfg => setNewAccountsDisabled(cfg?.newAccountsDisabledByDefault === true))
+      .catch(() => {})
+    return () => controller.abort()
+  }, [session, server, revision])
+
+  async function toggleNewAccountsDisabled(next: boolean) {
+    if (!session || newAccountsDisabledBusy) return
+    const prev = newAccountsDisabled
+    setNewAccountsDisabled(next)
+    setNewAccountsDisabledBusy(true)
+    try {
+      const saved = await saveGatewayConfig({ newAccountsDisabledByDefault: next })
+      const val = typeof saved?.newAccountsDisabledByDefault === 'boolean' ? saved.newAccountsDisabledByDefault : next
+      setNewAccountsDisabled(val)
+      store.toast(val ? t('已开启：新导入/添加的账号将默认设为禁用') : t('已关闭：新导入/添加的账号将默认启用'))
+    } catch (error) {
+      setNewAccountsDisabled(prev)
+      store.toast(t('保存失败：{message}', { message: error instanceof Error ? error.message : String(error) }))
+    } finally {
+      setNewAccountsDisabledBusy(false)
+    }
+  }
 
   useEffect(() => {
     void hasDownloadedApk().then(res => {
@@ -160,19 +189,38 @@ export function SettingsView() {
 
   const handleCheckAppUpdate = async () => {
     if (updatePhase === 'checking' || updatePhase === 'downloading') return
+    const prevPhase = updatePhase
+    const prevVersion = updateInfo?.latestVersion ?? null
     setUpdatePhase('checking')
     setUpdateErr('')
     try {
       const res = await checkMobileUpdate()
       setUpdateInfo(res)
       store.setMobileUpdate(res)
-      const hasNew = res.hasUpdate === true
-      setUpdatePhase(hasNew ? 'available' : res.hasUpdate === false ? 'latest' : 'idle')
-      if (res.hasUpdate === false) store.toast('当前已是最新版本', 'success')
-      else if (res.hasUpdate === null) store.toast('暂未发现适配当前设备的安装包', 'info')
+      if (res.hasUpdate === true) {
+        const keepDownloaded =
+          prevPhase === 'downloaded' &&
+          Boolean(prevVersion && res.latestVersion && res.latestVersion === prevVersion)
+        setUpdatePhase(keepDownloaded ? 'downloaded' : 'available')
+        if (prevVersion && res.latestVersion && res.latestVersion !== prevVersion) {
+          store.toast(`已发现更新版本 ${res.latestVersion}`, 'success')
+        } else if (
+          (prevPhase === 'available' || prevPhase === 'downloaded') &&
+          res.latestVersion &&
+          res.latestVersion === prevVersion
+        ) {
+          store.toast('已是当前最新可更新版本', 'info')
+        }
+      } else if (res.hasUpdate === false) {
+        setUpdatePhase('latest')
+        store.toast('当前已是最新版本', 'success')
+      } else {
+        setUpdatePhase('idle')
+        store.toast('暂未发现适配当前设备的安装包', 'info')
+      }
     } catch (err) {
       setUpdateErr(err instanceof Error ? err.message : '检查更新失败')
-      setUpdatePhase('idle')
+      setUpdatePhase(prevPhase)
     }
   }
 
@@ -432,6 +480,20 @@ export function SettingsView() {
             />
           }
         />
+        {session ? (
+          <ListItem
+            icon='shield'
+            title={t('新导入/添加的账号默认设为禁用')}
+            subtitle={t('不自动查余额、签到或转发，配好独立代理后再手动启用')}
+            trailing={
+              <CommonSwitch
+                checked={newAccountsDisabled}
+                disabled={newAccountsDisabledBusy}
+                onChange={next => void toggleNewAccountsDisabled(next)}
+              />
+            }
+          />
+        ) : null}
         <ListItem
           icon='sliders'
           title={t('自定义底部导航栏')}
@@ -439,6 +501,28 @@ export function SettingsView() {
           chevron
           onClick={() => store.openSheet({ kind: 'nav-customizer' })}
         />
+        {!packaged ? (
+          <ListItem
+            icon='monitor'
+            title={t('切换到桌面版网页')}
+            subtitle={t('在电脑版完整管理界面中打开当前网关')}
+            chevron
+            onClick={() => {
+              const w = window.innerWidth || document.documentElement.clientWidth || 0
+              const h = window.innerHeight || document.documentElement.clientHeight || 0
+              const coarse = Boolean(window.matchMedia?.('(pointer: coarse)').matches)
+              const narrowNow = (w > 0 && w <= 767) || (coarse && h > 0 && h <= 500)
+              try { sessionStorage.removeItem('agent2api.autoMobile') } catch { /* ignore */ }
+              if (narrowNow) {
+                try { localStorage.setItem('agent2api.uiView', 'desktop') } catch { /* ignore */ }
+                window.location.href = '/?view=desktop'
+              } else {
+                try { localStorage.removeItem('agent2api.uiView') } catch { /* ignore */ }
+                window.location.href = '/'
+              }
+            }}
+          />
+        ) : null}
       </ListGroup>
 
       <PickerSheet
@@ -452,7 +536,7 @@ export function SettingsView() {
 
       <SectionHeader title='应用更新与数据安全' />
       <CommonCard>
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
             <span className='fc-icon-badge'>
               <GlyphIcon name='bolt' size={18} />
@@ -492,21 +576,39 @@ export function SettingsView() {
               取消
             </button>
           ) : updatePhase === 'downloaded' ? (
-            <button
-              type='button'
-              className='fc-btn is-primary is-sm is-pill'
-              onClick={handleInstallApk}
-            >
-              安装
-            </button>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+              <button
+                type='button'
+                className='fc-btn is-tonal is-sm is-pill'
+                onClick={handleCheckAppUpdate}
+              >
+                重新检查
+              </button>
+              <button
+                type='button'
+                className='fc-btn is-primary is-sm is-pill'
+                onClick={handleInstallApk}
+              >
+                安装
+              </button>
+            </div>
           ) : updatePhase === 'available' ? (
-            <button
-              type='button'
-              className='fc-btn is-primary is-sm is-pill'
-              onClick={selfUpdate ? handleDownloadApk : handleOpenExternalUpdate}
-            >
-              {selfUpdate ? '立即更新' : hasDirectIpa ? '下载 IPA' : '官网下载'}
-            </button>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+              <button
+                type='button'
+                className='fc-btn is-tonal is-sm is-pill'
+                onClick={handleCheckAppUpdate}
+              >
+                重新检查
+              </button>
+              <button
+                type='button'
+                className='fc-btn is-primary is-sm is-pill'
+                onClick={selfUpdate ? handleDownloadApk : handleOpenExternalUpdate}
+              >
+                {selfUpdate ? '立即更新' : hasDirectIpa ? '下载 IPA' : '官网下载'}
+              </button>
+            </div>
           ) : (
             <button
               type='button'
@@ -605,7 +707,7 @@ export function SettingsView() {
         <ListItem
           icon='link'
           title='第三方登录 (OAuth)'
-          subtitle='配置 Google / GitHub 登录白名单与绑定账号'
+          subtitle='配置 Google / GitHub / OIDC 登录白名单与绑定账号'
           chevron
           onClick={() => store.openSheet({ kind: 'oauth' })}
         />

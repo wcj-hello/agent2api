@@ -46,7 +46,7 @@ Os **apps de desktop** (Windows / macOS / Linux) bastam ser iniciados após a in
 
 Fechar a janela apenas minimiza para a bandeja, e o gateway continua encaminhando em segundo plano; para sair de verdade, clique com o botão direito no ícone da bandeja e escolha "Sair".
 
-> **Primeira abertura no macOS**: o app dentro do dmg não tem assinatura de código nem notarização da Apple (assinar exige uma conta paga de Apple Developer — veja a explicação em `.github/workflows/build.yml`), então o Gatekeeper bloqueia a primeira execução. Libere uma vez em "Ajustes do Sistema → Privacidade e Segurança" e ele abre normalmente depois.
+> **Primeira abertura e permissão de rede local no macOS**: o app dentro do dmg usa assinatura ad-hoc sem certificado pago de Apple Developer ID nem notarização, então o Gatekeeper continua bloqueando a primeira execução — libere uma vez em "Ajustes do Sistema → Privacidade e Segurança". No macOS 15+, permita o aviso de Rede Local ao conectar a serviços na LAN; como a assinatura ad-hoc muda a cada versão, se a conexão LAN for bloqueada após atualizar, desative e ative novamente o Agent2API em "Ajustes do Sistema → Privacidade e Segurança → Rede Local".
 >
 > **Notas do desktop Linux**: a bandeja depende de `libayatana-appindicator3` (a maioria dos ambientes traz; instale `libayatana-appindicator3-1` e reabra se o ícone não aparecer). Um AppImage precisa do bit de execução antes da primeira execução (`chmod +x`; o app o define automaticamente ao escolher "Abrir instalador"). Atualizações: o deb passa pelo instalador do sistema (ele pede sua senha uma vez), enquanto o AppImage é atualizado substituindo o arquivo.
 >
@@ -150,10 +150,28 @@ Tanto o administrador quanto a chave de gateway podem ser predefinidos por vari�
 | `AGENT2API_PROXY_API_KEY` | Predefine uma chave de gateway e dispensa "criar a primeira no painel" |
 | `AGENT2API_PROXY_HOME` | Diretório de dados |
 | `AGENT2API_HOST` / `AGENT2API_PROXY_PORT` | Endereço de escuta (padrão `0.0.0.0`) / porta (padrão `3065`) |
+| `AGENT2API_TLS_CERT` / `AGENT2API_TLS_KEY` | Caminhos da cadeia de certificados PEM e da chave privada sem senha. Defina ambos para usar HTTPS no gateway e no painel sem mudar as portas. Deixe ambos vazios para usar HTTP. Se faltar um ou a leitura falhar, o servidor não inicia. |
+| `AGENT2API_TRUSTED_PROXIES` | Lista branca de IPs/CIDRs de proxies reversos confiáveis separados por vírgula (ex.: `127.0.0.1/32,10.0.0.0/8`). Vazia por padrão (cabeçalhos de encaminhamento são ignorados); quando o par direto corresponde, o IP do cliente é resolvido da direita para a esquerda em `X-Forwarded-For` |
+| `AGENT2API_IP_WHITELIST` | Regras somente leitura da lista branca global de IPs (IP/CIDR separados por vírgula, ex.: `10.0.0.0/8,203.0.113.5`). Mescladas às regras do banco e exibidas como somente leitura no painel |
+| `AGENT2API_IP_WHITELIST_DISABLE` | Defina como `1` / `true` / `on` para ignorar temporariamente a lista branca global de IPs (apenas para desbloqueio emergencial; remova e reinicie após corrigir as regras) |
+| `AGENT2API_ALLOW_API_KEY_MANAGEMENT` | Sobrescreve se chaves de API irrestritas podem acessar endpoints de gerenciamento comuns com o login de administrador ativo (`1`/`true`/`0`/`false`). Segue o painel (desativado por padrão) quando ausente; configurações críticas de segurança sempre exigem sessão de administrador |
+| `AGENT2API_GATEWAY_MAX_BODY_BYTES` | Tamanho máximo do corpo de uma requisição de inferência em bytes (inteiro positivo, sem limite por padrão). Requisições maiores recebem HTTP 413. |
 | `AGENT2API_PANEL_PORT` | Separa o painel em outra porta: o plano de gerenciamento escuta nela e a porta principal serve apenas `/v1/*` |
 | `AGENT2API_ALLOW_NO_KEY` | `1` desativa o fail-closed (somente redes internas) |
 | `AGENT2API_LOG_FILE` | Caminho do arquivo de log; padrão `{diretório de dados}/logs/server.log` |
 | `AGENT2API_VERBOSE` | `1` ativa o log de debug |
+| `AGENT2API_BUN_PATH` | Caminho absoluto de um executável Bun local (1.2.0+) para plugins de script de terceiros; tem prioridade sobre as configurações da interface |
+| `AGENT2API_AGY_MAX_POOLED_PROCS` | Limite do pool de processos ociosos do Antigravity `agy acp` (padrão `4`, faixa 0–64; `0` encerra processos ociosos logo após o uso) |
+| `AGENT2API_AGY_IDLE_TTL_SECS` | Tempo limite de ociosidade para reciclagem de processos Antigravity `agy acp` (segundos, padrão `180`, faixa 10–3600) |
+| `AGENT2API_SAFEGUARDS_ENABLED` | Ativa a verificação de segurança no servidor para o Auto mode do Claude Code: padrão `0` (desativado), defina `1` para ativar (as configurações salvas no painel têm prioridade sobre variáveis de ambiente) |
+| `AGENT2API_SAFEGUARDS_CLASSIFIER_MODEL` | Modelo classificador para a verificação de segurança do Auto mode do Claude Code (qualquer modelo, alias ou grupo de rota ativo no gateway; recomenda-se modelo leve; configurações do painel têm prioridade) |
+| `AGENT2API_SAFEGUARDS_TIMEOUT_SECS` | Tempo limite por revisão de segurança do Auto mode do Claude Code (segundos, padrão `20`, faixa 5–120; configurações do painel têm prioridade) |
+
+**HTTPS**
+
+- A porta passa a aceitar apenas HTTPS. Conexões HTTP são encerradas sem redirecionamento. Troque `http://` por `https://` nos favoritos do navegador, nos clientes de IA e no aplicativo móvel. Para agentes locais que usam `https://127.0.0.1`, o cliente precisa confiar no certificado e o certificado deve cobrir esse IP.
+- O servidor verifica os arquivos a cada 30 segundos. No Unix, envie `SIGHUP` para verificar imediatamente. Só um par válido é aplicado às novas conexões. Em caso de falha, o servidor mantém o certificado anterior e tenta novamente sem interromper conexões abertas. No Docker, monte o diretório inteiro de certificados em modo somente leitura (por exemplo, `./certs:/tls:ro`) para que o contêiner veja os arquivos substituídos na renovação.
+- No Linux, por padrão, o `install.sh` executa o serviço systemd com a conta do usuário conectado. Se essa conta não puder ler os diretórios `/etc/letsencrypt/live` ou `archive` do Certbot, copie a cadeia e a chave após cada renovação para um diretório dedicado que o serviço possa ler, como `/etc/agent2api/tls`. Restrinja a leitura da chave privada. Somente o modo HTTPS trata `SIGHUP`. No modo HTTP, o sinal encerra o processo por padrão.
 
 No Linux coloque-as em `/etc/agent2api/agent2api.env`; no Windows edite a chave de registro do serviço `HKLM\SYSTEM\CurrentControlSet\Services\Agent2API\Environment` (o `install-service.ps1` grava as configurações básicas e, nas execuções seguintes, preserva as existentes, alterando apenas as opções informadas explicitamente como parâmetros).
 
@@ -194,11 +212,23 @@ Variáveis de ambiente (todas opcionais):
 | `AGENT2API_ADMIN_USER` + `AGENT2API_ADMIN_PASSWORD` | Predefine o administrador e a senha (a senha vai em texto puro e é transformada em hash na inicialização). Sem isso, use o cadastro no painel |
 | `AGENT2API_PANEL_PORT` | Painel em porta separada: ao definir, o painel (interface + `/api/*`) escuta só nessa porta e basta mapear a porta principal publicamente para manter o plano de gerenciamento interno (vincule a porta do painel ao loopback, como `127.0.0.1:3066:3066`) |
 | `AGENT2API_HOST` / `AGENT2API_PROXY_PORT` | Endereço de escuta (padrão `0.0.0.0`) / porta (padrão `3065`) |
+| `AGENT2API_TLS_CERT` / `AGENT2API_TLS_KEY` | Caminhos da cadeia de certificados PEM e da chave privada sem senha. Defina ambos para usar HTTPS no gateway e no painel sem mudar as portas. Deixe ambos vazios para usar HTTP. Se faltar um ou a leitura falhar, o servidor não inicia. |
+| `AGENT2API_TRUSTED_PROXIES` | Lista branca de IPs/CIDRs de proxies reversos confiáveis separados por vírgula (ex.: bridge padrão do Docker `172.17.0.1/32` ou sub-rede interna `172.16.0.0/12`). Vazia por padrão (cabeçalhos de encaminhamento são ignorados); quando o par direto corresponde, o IP do cliente é resolvido da direita para a esquerda em `X-Forwarded-For`. Obrigatória atrás do Nginx ou outro proxy reverso para evitar que o bloqueio de força bruta bloqueie o IP da bridge |
+| `AGENT2API_IP_WHITELIST` | Regras somente leitura da lista branca global de IPs (IP/CIDR separados por vírgula, ex.: `10.0.0.0/8,203.0.113.5`). Mescladas às regras do banco e exibidas como somente leitura no painel |
+| `AGENT2API_IP_WHITELIST_DISABLE` | Defina como `1` / `true` / `on` para ignorar temporariamente a lista branca global de IPs (apenas para desbloqueio emergencial; remova e reinicie após corrigir as regras) |
+| `AGENT2API_ALLOW_API_KEY_MANAGEMENT` | Sobrescreve se chaves de API irrestritas podem acessar endpoints de gerenciamento comuns com o login de administrador ativo (`1`/`true`/`0`/`false`). Segue o painel (desativado por padrão) quando ausente; configurações críticas de segurança sempre exigem sessão de administrador |
+| `AGENT2API_GATEWAY_MAX_BODY_BYTES` | Tamanho máximo do corpo de uma requisição de inferência em bytes (inteiro positivo, sem limite por padrão). Requisições maiores recebem HTTP 413. |
 | `AGENT2API_ALLOW_NO_KEY` | `1` desativa o fail-closed (serve `/v1` mesmo sem chave configurada — só para redes internas) |
 | `AGENT2API_CAPTCHA_ENABLED` | Widget de verificação humana na tela de login: `1` ativado (padrão), `0` desativado |
+| `TZ` | Fuso horário do processo do contêiner (padrão `Asia/Shanghai`). Cortes diários de relatório/registro de requisições, aquecimento de contas, relatório diário de créditos, janelas de uso/limite de chaves e retenção de logs seguem esse valor. Fora da China, defina explicitamente (ex.: `UTC`); alterá-lo desloca todos esses limites diários |
 | `AGENT2API_SELF_UPDATE` | Ponto de atualização dentro do contêiner: `1` ativado por padrão (o painel oferece "Baixar e atualizar"); `0` desativa e deixa apenas a atualização manual |
 | `AGENT2API_IMAGE_CACHE_MB` | Limite do cache em memória de download das imagens geradas (MiB, padrão `128`, faixa 8–4096). Valores inválidos ou fora da faixa voltam ao padrão |
 | `AGENT2API_IMAGE_COMPRESS_CACHE_MB` | Limite do cache em memória do resultado da compactação de imagens de sessão (MiB, padrão `128`, faixa 8–4096, mesmas regras) |
+| `AGENT2API_AGY_MAX_POOLED_PROCS` | Limite do pool de processos ociosos do Antigravity `agy acp` (padrão `4`, faixa 0–64; `0` encerra processos ociosos logo após o uso) |
+| `AGENT2API_AGY_IDLE_TTL_SECS` | Tempo limite de ociosidade para reciclagem de processos Antigravity `agy acp` (segundos, padrão `180`, faixa 10–3600) |
+| `AGENT2API_SAFEGUARDS_ENABLED` | Ativa a verificação de segurança no servidor para o Auto mode do Claude Code: padrão `0` (desativado), defina `1` para ativar (as configurações salvas no painel têm prioridade sobre variáveis de ambiente) |
+| `AGENT2API_SAFEGUARDS_CLASSIFIER_MODEL` | Modelo classificador para a verificação de segurança do Auto mode do Claude Code (qualquer modelo, alias ou grupo de rota ativo no gateway; recomenda-se modelo leve; configurações do painel têm prioridade) |
+| `AGENT2API_SAFEGUARDS_TIMEOUT_SECS` | Tempo limite por revisão de segurança do Auto mode do Claude Code (segundos, padrão `20`, faixa 5–120; configurações do painel têm prioridade) |
 
 As atualizações de software e plugins consultam versões e baixam pacotes somente pelo [site oficial do Agent2API](https://agent2api.dev/downloads). Fontes personalizadas e aceleradores do GitHub não são mais aceitos, e nenhum token do GitHub é necessário. O proxy de saída para acessar o site pode ser escolhido nas configurações de atualização.
 
@@ -275,6 +305,7 @@ Ao expor o painel ou o gateway atrás do Nginx, aumentar apenas `proxy_read_time
 
 - **Desative buffering e gzip em `/api/panel/events`**: o servidor envia um heartbeat a cada 15 segundos e já define `X-Accel-Buffering: no` e `Cache-Control: no-cache, no-store, no-transform`, mas se o Nginx estiver com `gzip on` (ou houver uma CDN/proxy à frente comprimindo ou fazendo buffer), os pequenos blocos SSE podem ficar retidos até o frontend expirar e reconectar em loop.
 - **Encaminhe `/health` sem alterações**: o painel verifica periodicamente o JSON retornado por `/health`. Se o proxy bloquear, reescrever ou deixar de encaminhar `/health`, o aviso de desconexão aparecerá repetidamente no topo. Em implantações com portas separadas (`AGENT2API_PANEL_PORT`), a porta do painel também serve `/health` (versões `3.6.3` e anteriores não montavam `/health` na porta do painel, exigindo encaminhar `location = /health` para a porta do gateway no proxy reverso do painel).
+- **Preservar o IP real do cliente (obrigatório atrás de proxy reverso)**: por padrão, o gateway usa apenas o endereço TCP direto e ignora `X-Forwarded-For` / `X-Real-IP` para evitar falsificação. Além disso, o bloqueio automático por falhas consecutivas de login fica ativado por padrão e isenta apenas endereços loopback (`127.0.0.1` / `::1`). Em **rede bridge do Docker + Nginx** sem lista branca configurada, todo o tráfego aparece vindo do IP da bridge (como `172.17.0.1`), e ao atingir o limite de falhas todos os usuários atrás do proxy — inclusive o administrador — ficam bloqueados. Defina `AGENT2API_TRUSTED_PROXIES` no processo do gateway (ex.: `127.0.0.1/32` na mesma máquina, `172.17.0.1/32` para a bridge padrão do Docker, ou o IP/CIDR real do proxy em redes personalizadas; cadeias com múltiplos saltos são removidas da direita para a esquerda e `X-Real-IP` não é usado isoladamente) e garanta que o Nginx encaminhe `X-Forwarded-For`. Inclua apenas proxies sob seu controle e nunca use `0.0.0.0/0`.
 
 Configuração de referência:
 
@@ -310,6 +341,24 @@ location = /api/panel/events {
 ```
 
 > Se houver outra CDN, WAF ou proxy reverso à frente do Nginx, desative também o buffering e a compressão para `/api/panel/events` (e para os endpoints de streaming em `/v1/`).
+>
+> **Como recuperar se o IP da bridge do Docker já foi bloqueado?**
+>
+> 1. **Recomendado (sem mexer no banco)**: adicione `AGENT2API_TRUSTED_PROXIES` ao contêiner (por exemplo `172.17.0.1/32`), confirme que o Nginx encaminha `X-Forwarded-For` e reinicie o contêiner. O gateway passará a identificar o seu IP real, permitindo entrar imediatamente e desbloquear o IP antigo da bridge em Configurações → Segurança → Lista negra de IPs e proteção contra força bruta.
+> 2. **Limpeza emergencial da lista negra**: os bloqueios ficam salvos na tabela `kv` do banco `agent2api.db` (chave `panelIpBlacklist`), portanto apenas reiniciar não remove o bloqueio. Se não puder ajustar o proxy agora, pare o contêiner/serviço, apague esse registro e inicie novamente (contas, chaves do gateway e logs não são afetados):
+>
+>    ```bash
+>    docker compose stop
+>    sqlite3 ./data/agent2api.db "DELETE FROM kv WHERE key='panelIpBlacklist';"
+>    docker compose start
+>    ```
+>
+>    Configure `AGENT2API_TRUSTED_PROXIES` assim que possível para evitar novos bloqueios.
+>
+> **Como recuperar se ficar bloqueado pela lista branca global de IPs?**
+>
+> 1. **Recomendado (desvio temporário)**: defina `AGENT2API_IP_WHITELIST_DISABLE=1` no serviço ou contêiner e reinicie para ignorar temporariamente a lista branca. Entre no painel, ajuste ou desative as regras em Configurações → Segurança → Lista branca global de IPs, e depois remova a variável e reinicie novamente.
+> 2. **Limpeza pelo banco**: a lista branca fica salva na tabela `kv` de `agent2api.db` (chave `panelIpWhitelist`). Pare o serviço/contêiner, execute `sqlite3 ./data/agent2api.db "DELETE FROM kv WHERE key='panelIpWhitelist';"` e inicie novamente (contas, chaves do gateway e logs não são afetados).
 
 ## Celular
 
@@ -354,7 +403,7 @@ Na primeira execução aparece uma tela "Servidores". São três passos:
 
 **Limitações conhecidas do APK**:
 
-- Sem esquema, usa um endereço `http://` de rede local em texto claro. O risco é "interceptável na mesma rede local"; o gateway em si continua exigindo login de administrador. Para eliminar isso, configure TLS no gateway (um proxy reverso ou túnel serve) e informe um endereço `https://` — o esquema é preservado como digitado, e um certificado inválido faz o teste de conexão falhar na hora.
+- Sem esquema, usa um endereço `http://` de rede local em texto claro. O risco é "interceptável na mesma rede local"; o gateway em si continua exigindo login de administrador. Para eliminar isso, configure TLS no gateway (HTTPS nativo, proxy reverso ou túnel) e informe um endereço `https://` — o esquema é preservado como digitado, e um certificado inválido faz o teste de conexão falhar na hora.
 - A interface segue a versão do APK, não a do gateway. Se uma atualização do gateway adicionar telas novas, é preciso um APK mais novo para vê-las; mudanças apenas de dados não são afetadas.
 
 ### Instalar o IPA (iOS)

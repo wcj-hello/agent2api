@@ -142,18 +142,21 @@ pub mod config;
 pub mod config_migration;
 mod compression;
 pub mod core;
+pub mod crash_report;
 pub mod db;
 pub mod errors;
 pub mod http;
 pub mod logging;
 pub mod logs_store;
 mod listener;
+mod tls;
 mod shutdown;
 pub use core::runtime_capacity::{active_work_counts, ActiveWorkCounts};
 pub use shutdown::ServerHandle;
 mod panel_captcha;
 pub mod request_stats;
 mod static_files;
+pub mod trusted_proxies;
 pub use static_files::EmbeddedUiAssets;
 
 #[cfg(test)]
@@ -274,6 +277,15 @@ pub struct ServerState {
 }
 
 impl ServerState {
+    /// 当前进程直接提供的协议。桌面壳始终使用 HTTP，外部反代不影响本机配置。
+    pub fn local_scheme(&self) -> &'static str {
+        if !self.local_panel && std::env::var_os("AGENT2API_TLS_CERT").is_some_and(|path| !path.is_empty()) {
+            "https"
+        } else {
+            "http"
+        }
+    }
+
     /// 构造服务状态，并完成启动期的准备工作。
     ///
     /// 顺序很重要（对照 server.mjs 336-353 行）：
@@ -396,17 +408,8 @@ impl ServerState {
         // 回答之后（见 `core::assistant_sessions` 的模块头）。
         core::assistant_sessions::install(db.clone());
         core::assistant_images::install(db.clone());
-        // 定时签到的「签到范围」一次性补齐：把加入版本晚于配置里那一版的家补进
-        // 每条条目的范围（用户的期望是 OfficeAce 果办 / CodeArts 默认开启）。
-        // 放在这里是因为它要读写配置快照（`config::init` 已在上方就位），且必须早于
-        // 第一次 `/api/checkin-schedules` —— 界面读到的就该是补过的清单。
-        // 只补一次：版本写上去之后，用户取消勾选就真的生效了。
-        if core::checkin_schedules::extend_providers_once() {
-            logging::console_line(
-                "[Checkin]",
-                "已把新加入的签到提供商补进定时条目的签到范围（OfficeAce 果办 / CodeArts）",
-            );
-        }
+        // 定时签到的「签到范围」一次性补齐统一由插件加载/热切换完成时触发
+        // （`checkin_schedules::extend_plugin_providers_once`），不再依赖内置常量表。
         // 每账号的「限制器」（余额 / Token 规则列表）：Token 周期消耗的窗口
         // 聚合读同一个库（schema v9 的聚合索引），装句柄即可 —— 事实表的刷新
         // 由 usage_query 的心跳循环驱动（见 limiter 模块头）。
@@ -477,6 +480,8 @@ impl ServerState {
         // 但写入静默丢弃、读取返回空（日志丢一条不影响任何业务，降级值见
         // `LogStore` 各方法的说明）。
         logging::init_store(db.clone(), verbose);
+        // 初始化可信反代白名单（配置有值或包含无效条目时在启动阶段记日志）。
+        let _ = trusted_proxies::current();
         // 调试模式的原始报文存储：无论开关是否打开都初始化 —— 开关是**逐请求**
         // 判定的（改完设置下一个请求就生效），存储没就绪会让开启后的第一批
         // 请求无处可落。

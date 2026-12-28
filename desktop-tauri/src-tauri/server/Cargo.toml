@@ -1,6 +1,6 @@
 [package]
 name = "agent2api-server"
-version = "3.6.6"
+version = "3.7.7"
 description = "Agent2API 网关本体 — AI 路由网关与 Agent 客户端接管（桌面端与 headless 服务器共用）"
 authors = ["Agent2API"]
 edition = "2021"
@@ -59,17 +59,9 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"
 # 刻意只有 serde/base64 —— 它要能被第三方插件作者直接依赖，不能拖进网关的
 # 依赖树（见该 crate 的 Cargo.toml 注释）。
 #
-# ── 契约库从插件仓库按 tag 引用 ─────────────────────────────
-# 契约库随插件仓库独立（ProvidersPlugin/Agent2Providers），不再走本地路径。
-# 改协议时：在插件仓库改 → 打新 tag → 更新下面这行。
-#
-# 本地联调（同时改网关与契约库）：在**仓库根**的 `.cargo/config.toml` 里加
-# ```toml
-# [patch."https://github.com/ProvidersPlugin/Agent2Providers"]
-# agent2api-provider-protocol = { path = "../Agent2Providers/crates/provider-protocol" }
-# ```
-# 不要改这一行 —— 那会让干净 clone 的构建依赖某个人的磁盘布局。
-agent2api-provider-protocol = { git = "https://github.com/ProvidersPlugin/Agent2Providers", tag = "v3.4.0" }
+# ── 契约库归主程序维护（本地 workspace 路径）────────────────
+# 不再反向依赖插件仓库，避免改动协议或构建主程序时受插件仓库牵制。
+agent2api-provider-protocol = { path = "../protocol" }
 # LTS 安全补丁；不链接 WASI，不向插件暴露文件、进程或环境变量。
 # `pulley` 供 ARM64 Linux 在老内核或受限容器不支持 `membarrier` 时自动回退解释执行（Issue #767）。
 wasmtime = { version = "36.0.19", default-features = false, features = ["async", "cache", "cranelift", "pooling-allocator", "pulley", "runtime", "std"] }
@@ -88,6 +80,8 @@ url = "2"
 # 见 api::responses_ws）。只是入站 upgrade 需要的 feature，
 # 出站 wss（MonkeyCode）仍走 tokio-tungstenite。
 axum = { version = "0.8", features = ["multipart", "ws"] }
+# 视觉分析通过 oneshot 在进程内调用网关，复用正常请求中间件。
+tower = { version = "0.5", features = ["util"] }
 # 出站请求：rustls（纯 Rust，不依赖系统 openssl）+ socks5 出网代理。
 # `system-proxy` 打开 hyper-util 的系统代理匹配器（Windows / macOS 系统设置 +
 # 环境变量）：只有「跟随系统代理」那条出口（`egress::client_for_system_proxy`，
@@ -103,6 +97,8 @@ hyper-util = { version = "0.1.20", features = ["client-proxy", "client-proxy-sys
 # 的 Mozilla 根集，只是两家依赖锁在 0.26 / 1.x 两个版本上，属同一套数据，
 # 不是第二套 TLS 栈；刻意不用 native-roots，免得再拉平台证书库那一串依赖）。
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
+# 入站 HTTPS 和出站请求共用 rustls / ring。
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 # 解析 DSH 等代理客户端的 YAML 配置。
 serde_yaml = "0.9"
 # DSH 的 Cordis 配置含序列、注释和 !!js 标签，编辑时保留未触及的语法树。
@@ -197,6 +193,10 @@ windows = { version = "0.61", features = [
     # 枚举注册表卸载项定位客户端安装目录
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    # Codex MSIX 原生应用激活回退（providers/codex_subscription/switch_account/desktop_win.rs）
+    "Win32_System_Com",
+    "Win32_UI_Shell",
 ] }
 # Windows 服务形态（bin/service.rs）：`--service` 参数下把进程交给 SCM
 # （StartServiceCtrlDispatcherW + 控制事件回调 + 状态上报）。
@@ -243,9 +243,6 @@ tikv-jemallocator = "0.7"
 libc = "0.2"
 
 [dev-dependencies]
-# 路由级测试用 `ServiceExt::oneshot` 直接打 Router（不占端口、不跑 serve），
-# 见 `server/http.rs` 的 CORS 用例。util 是 oneshot 所在的那个 feature。
-tower = { version = "0.5", features = ["util"] }
 # 尺寸墙探针要给同一个请求体做 gzip 对照（`codearts/chat.rs` 的 size_wall 用例）。
 # 只在测试目标里链，不进 release 产物；锁文件里本来就有这个包，没有新增解析结果。
 flate2 = "1"

@@ -50,6 +50,12 @@ pub struct AttemptDetail {
     pub parallel_batch: Option<String>,
     #[serde(rename = "parallelOutcome", default, skip_serializing_if = "Option::is_none")]
     pub parallel_outcome: Option<String>,
+    #[serde(rename = "proxyMode", default, skip_serializing_if = "Option::is_none")]
+    pub proxy_mode: Option<String>,
+    #[serde(rename = "proxyLabel", default, skip_serializing_if = "Option::is_none")]
+    pub proxy_label: Option<String>,
+    #[serde(rename = "proxyAddr", default, skip_serializing_if = "Option::is_none")]
+    pub proxy_addr: Option<String>,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -59,6 +65,8 @@ pub struct RetryEvent {
     pub status: Option<i64>,
     #[serde(rename = "delayMs", default)]
     pub delay_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 impl TelemetrySnapshot {
@@ -87,7 +95,7 @@ impl RequestTelemetry {
     /// 与特殊请求路由的改写记录（`compactRoute` / `titleRoute`）。它们在选路
     /// 之前就已确定，而选路会在每轮重试时整份覆盖 —— 不在这里搬过去，
     /// 回放页就只剩最后一次的选路结果，看不到「这条请求被改写过模型」。
-    const PRESERVED: &'static [&'static str] = &["visionCompatibility", "compactRoute", "titleRoute", "errorPolicyConfig", "parallel"];
+    const PRESERVED: &'static [&'static str] = &["visionCompatibility", "compactRoute", "titleRoute", "errorPolicyConfig", "parallel", "serviceTier"];
 
     pub fn set_route_decision(&self, mut decision: Value) {
         let mut guard = self.lock();
@@ -149,8 +157,70 @@ impl RequestTelemetry {
             started_at: Some(crate::server::logging::now_ms()), response_at: None, finished_at: None,
             status: None, error: None, retries: Vec::new(), notice: pending_notice, body_bytes: None, error_policy: None,
             parallel_batch: None, parallel_outcome: None,
+            proxy_mode: None, proxy_label: None, proxy_addr: None,
         });
         self.enter_phase(&mut guard, LogPhase::Waiting);
         self.flush_live(&guard);
+    }
+
+    pub fn note_attempt_proxy(
+        &self,
+        proxy: Option<&crate::server::core::proxies::ResolvedProxy>,
+        system_proxy: bool,
+    ) {
+        let mut guard = self.lock();
+        let Some(last) = guard.current_attempt_mut() else { return };
+        match proxy {
+            None => {
+                last.proxy_mode = Some(if system_proxy { "system" } else { "direct" }.to_string());
+                last.proxy_label = None;
+                last.proxy_addr = None;
+            }
+            Some(resolved) => {
+                let mode = match resolved.source.as_str() {
+                    "global" | "system" => "global",
+                    _ => "account",
+                };
+                last.proxy_mode = Some(mode.to_string());
+                let label = resolved.label.trim();
+                last.proxy_label = (!label.is_empty()).then(|| truncate_chars(label, MAX_ATTEMPT_ACCOUNT_CHARS));
+                let host = resolved.host.trim();
+                if !host.is_empty() {
+                    let proto = if resolved.protocol.trim().is_empty() { "http" } else { resolved.protocol.trim() };
+                    let addr = match resolved.port {
+                        Some(port) => format!("{proto}://{host}:{port}"),
+                        None => format!("{proto}://{host}"),
+                    };
+                    last.proxy_addr = Some(truncate_chars(&addr, MAX_ATTEMPT_NOTICE_CHARS));
+                } else {
+                    last.proxy_addr = None;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RequestTelemetry;
+
+    #[test]
+    fn note_attempt_proxy_distinguishes_system_proxy_and_direct() {
+        let telemetry = RequestTelemetry::new();
+        telemetry.note_attempt(Some("acc-1"), "account-1", "workbuddy-intl");
+        telemetry.note_attempt_started("workbuddy-intl", "account-1");
+        telemetry.note_attempt_proxy(None, true);
+        let first = telemetry.snapshot().attempts_detail.pop().expect("first attempt");
+        assert_eq!(first.proxy_mode.as_deref(), Some("system"));
+        assert!(first.proxy_label.is_none());
+        assert!(first.proxy_addr.is_none());
+
+        telemetry.note_attempt(Some("acc-2"), "account-2", "workbuddy-intl");
+        telemetry.note_attempt_started("workbuddy-intl", "account-2");
+        telemetry.note_attempt_proxy(None, false);
+        let second = telemetry.snapshot().attempts_detail.pop().expect("second attempt");
+        assert_eq!(second.proxy_mode.as_deref(), Some("direct"));
+        assert!(second.proxy_label.is_none());
+        assert!(second.proxy_addr.is_none());
     }
 }

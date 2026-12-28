@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   cancelDynamicLogin,
+  checkinStoppedNote,
   createAccountDirect,
   fetchCheckinCenter,
   fetchLoginMethods,
@@ -27,6 +28,7 @@ import {
   totalAccountCount,
   type CredentialUploadItem,
 } from '../../../ui-shared/plugin-credential-analysis'
+import { AddCustomProviderForm } from './AddCustomProviderForm'
 import { MobileCredentialField, type MobileCredentialSpec } from './MobileCredentialField'
 import { MobileInteractionPanel } from './MobileInteractionPanel'
 import { MobileSmsLogin } from './MobileSmsLogin'
@@ -35,6 +37,7 @@ import {
   BottomSheet,
   CommonCard,
   CommonSwitch,
+  ConnectedButtonGroup,
   EmptyBlock,
   ListGroup,
   ListItem,
@@ -83,7 +86,7 @@ export function CheckinSheet({ onClose }: { onClose: () => void }) {
     try {
       const res = await runCheckin()
       const ok = (res.succeeded ?? 0) + (res.alreadyDone ?? 0)
-      store.toast(`一键签到完成：成功 ${ok} 个`, 'success')
+      store.toast(`一键签到完成：成功 ${ok} 个${checkinStoppedNote(res)}`, 'success')
       await reload()
     } catch (err) {
       store.toast(err instanceof Error ? err.message : '签到失败', 'danger')
@@ -232,6 +235,7 @@ export function AddAccountSheet({
 }) {
   const { session } = useStore()
   const providers = (session?.accounts?.providers || []).filter(p => p.id && p.loginAvailable !== false)
+  const [addTab, setAddTab] = useState<'plugin' | 'preset' | 'custom'>('plugin')
 
   const [selectedProvider, setSelectedProvider] = useState(
     () => defaultProvider || providers[0]?.id || 'codebuddy',
@@ -528,8 +532,31 @@ export function AddAccountSheet({
   }
 
   return (
-    <BottomSheet open title={t('添加账号')} onClose={handleClose}>
-      <CommonCard>
+    <BottomSheet
+      open
+      title={t('添加账号')}
+      onClose={handleClose}
+      fixedHeader={
+        <ConnectedButtonGroup
+          options={[
+            { id: 'plugin', label: t('插件登录') },
+            { id: 'preset', label: t('API 模板') },
+            { id: 'custom', label: t('自建 API') },
+          ]}
+          value={addTab}
+          onChange={next => {
+            if (next === addTab) return
+            cancelActiveFlow()
+            setAddTab(next)
+          }}
+        />
+      }
+    >
+      {addTab !== 'plugin' ? (
+        <AddCustomProviderForm mode={addTab} onSuccess={handleClose} />
+      ) : (
+        <>
+          <CommonCard>
         <div style={{ fontSize: 13, fontWeight: 700, color: 'var(--fc-text-secondary)' }}>
           {t('选择提供商')}
         </div>
@@ -823,14 +850,16 @@ export function AddAccountSheet({
         )}
       </CommonCard>
 
-      {loginFlow && !isSmsMethod ? (
-        <MobileInteractionPanel
-          flow={loginFlow}
-          statusMsg={statusMsg}
-          onBusyChange={setBusy}
-          onCancel={cancelActiveFlow}
-        />
-      ) : null}
+          {loginFlow && !isSmsMethod ? (
+            <MobileInteractionPanel
+              flow={loginFlow}
+              statusMsg={statusMsg}
+              onBusyChange={setBusy}
+              onCancel={cancelActiveFlow}
+            />
+          ) : null}
+        </>
+      )}
     </BottomSheet>
   )
 }

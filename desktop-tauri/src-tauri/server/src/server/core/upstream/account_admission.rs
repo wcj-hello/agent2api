@@ -30,6 +30,7 @@ pub(super) async fn select(
     pinned: Option<&str>,
     conversation: &str,
     routing_ctx: &RequestRouting,
+    context_failover_floor: Option<u64>,
     connection: &mut ConnectionGuard,
     telemetry: &Arc<RequestTelemetry>,
 ) -> Result<RouteTarget, GatewayError> {
@@ -61,6 +62,7 @@ pub(super) async fn select(
             pinned,
             conversation,
             routing_ctx,
+            context_failover_floor,
         )
         .await;
         match selected {
@@ -248,6 +250,14 @@ fn queue_wait_reason(waited_concurrency: bool, waited_rpm: bool) -> &'static str
     }
 }
 
+fn format_provider_labels(providers: &[&str]) -> String {
+    providers
+        .iter()
+        .map(|provider| crate::server::core::providers::label_of(provider))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn busy_timeout(
     providers: &[&str],
     tried_count: usize,
@@ -258,7 +268,7 @@ fn busy_timeout(
         "[Upstream]",
         &format!(
             "⚠️ 路由内可用账号均忙，排队超时 (503 account_busy): 提供商=[{}] 已尝试排除={} 等待={}ms 上限={}s",
-            providers.join(","),
+            format_provider_labels(providers),
             tried_count,
             waited.as_millis(),
             wait_seconds,
@@ -287,7 +297,7 @@ fn rpm_timeout(
         &format!(
             "⚠️ 路由内可用账号均已达本地请求速率上限（RPM），{} (429 account_rate_limited): 提供商=[{}] 已尝试排除={} 等待={}ms 上限={}s",
             if wait_seconds == 0 { "未开启等待直接拒绝" } else { "排队等待超时" },
-            providers.join(","),
+            format_provider_labels(providers),
             tried_count,
             waited.as_millis(),
             wait_seconds,
@@ -322,6 +332,7 @@ pub(super) fn inspect_busy(
         };
         if account["enabled"] == false
             || account["hasCredentials"] == false
+            || account["needsRelogin"] == true
             || tried.contains(&crate::server::core::routing_groups::attempt_key(account))
         {
             continue;
@@ -516,7 +527,7 @@ mod tests {
                 for _ in 0..2 {
                     let mut conn = ConnectionGuard::new(service.connections());
                     let tel = Arc::new(RequestTelemetry::new());
-                    let target = select(&service, &providers, &keys, &[], None, "", &routing_ctx, &mut conn, &tel)
+                    let target = select(&service, &providers, &keys, &[], None, "", &routing_ctx, None, &mut conn, &tel)
                         .await
                         .expect("前 2 次请求应立即放行");
                     assert_eq!(target.account_id.as_deref(), Some(acc_id.as_str()));
@@ -526,7 +537,7 @@ mod tests {
                 let started = std::time::Instant::now();
                 let mut conn = ConnectionGuard::new(service.connections());
                 let tel = Arc::new(RequestTelemetry::new());
-                let target = select(&service, &providers, &keys, &[], None, "", &routing_ctx, &mut conn, &tel)
+                let target = select(&service, &providers, &keys, &[], None, "", &routing_ctx, None, &mut conn, &tel)
                     .await
                     .expect("滑窗释放后第 3 次请求应排队成功");
                 let elapsed = started.elapsed();
@@ -563,7 +574,7 @@ mod tests {
 
                 let mut conn1 = ConnectionGuard::new(service.connections());
                 let tel1 = Arc::new(RequestTelemetry::new());
-                select(&service, &providers, &keys, &[], None, "", &routing_ctx, &mut conn1, &tel1)
+                select(&service, &providers, &keys, &[], None, "", &routing_ctx, None, &mut conn1, &tel1)
                     .await
                     .expect("第 1 次应立即放行");
                 drop(conn1);
@@ -571,7 +582,7 @@ mod tests {
                 let started = std::time::Instant::now();
                 let mut conn2 = ConnectionGuard::new(service.connections());
                 let tel2 = Arc::new(RequestTelemetry::new());
-                let err = select(&service, &providers, &keys, &[], None, "", &routing_ctx, &mut conn2, &tel2)
+                let err = select(&service, &providers, &keys, &[], None, "", &routing_ctx, None, &mut conn2, &tel2)
                     .await
                     .err()
                     .expect("wait=0 时超速应立即返回 429");
@@ -605,7 +616,7 @@ mod tests {
 
                 let mut conn1 = ConnectionGuard::new(service.connections());
                 let tel1 = Arc::new(RequestTelemetry::new());
-                let t1 = select(&service, &providers, &keys, &[], None, "", &routing_ctx, &mut conn1, &tel1)
+                let t1 = select(&service, &providers, &keys, &[], None, "", &routing_ctx, None, &mut conn1, &tel1)
                     .await
                     .expect("第 1 次应选中账号 A");
                 assert_eq!(t1.account_id.as_deref(), Some(acc_a.as_str()));
@@ -613,7 +624,7 @@ mod tests {
                 let started = std::time::Instant::now();
                 let mut conn2 = ConnectionGuard::new(service.connections());
                 let tel2 = Arc::new(RequestTelemetry::new());
-                let t2 = select(&service, &providers, &keys, &[], None, "", &routing_ctx, &mut conn2, &tel2)
+                let t2 = select(&service, &providers, &keys, &[], None, "", &routing_ctx, None, &mut conn2, &tel2)
                     .await
                     .expect("A 满额后第 2 次应立即切换到有配额的 B");
                 assert_eq!(t2.account_id.as_deref(), Some(acc_b.as_str()));
@@ -640,7 +651,7 @@ mod tests {
 
                 let mut conn1 = ConnectionGuard::new(service.connections());
                 let tel1 = Arc::new(RequestTelemetry::new());
-                select(&service, &providers, &keys, &[], None, "", &routing_ctx, &mut conn1, &tel1)
+                select(&service, &providers, &keys, &[], None, "", &routing_ctx, None, &mut conn1, &tel1)
                     .await
                     .expect("第 1 次应放行");
                 drop(conn1);
@@ -656,7 +667,7 @@ mod tests {
 
                 let started = std::time::Instant::now();
                 let mut conn2 = ConnectionGuard::new(service.connections());
-                let err = select(&service, &providers, &keys, &[], None, "", &routing_ctx, &mut conn2, &tel2)
+                let err = select(&service, &providers, &keys, &[], None, "", &routing_ctx, None, &mut conn2, &tel2)
                     .await
                     .err()
                     .expect("排队中被取消应返回取消错误");
@@ -693,7 +704,7 @@ mod tests {
 
                     let mut conn1 = ConnectionGuard::new(service.connections());
                     let tel1 = Arc::new(RequestTelemetry::new());
-                    select(&service, &providers, &keys, &[], None, "", &routing_ctx, &mut conn1, &tel1)
+                    select(&service, &providers, &keys, &[], None, "", &routing_ctx, None, &mut conn1, &tel1)
                         .await
                         .expect("第 1 次应立即放行");
                     drop(conn1);
@@ -701,7 +712,7 @@ mod tests {
                     let started = std::time::Instant::now();
                     let mut conn2 = ConnectionGuard::new(service.connections());
                     let tel2 = Arc::new(RequestTelemetry::new());
-                    let err = select(&service, &providers, &keys, &[], None, "", &routing_ctx, &mut conn2, &tel2)
+                    let err = select(&service, &providers, &keys, &[], None, "", &routing_ctx, None, &mut conn2, &tel2)
                         .await
                         .err()
                         .expect("超过最长等待时间后应返回 429");

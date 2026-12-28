@@ -2,7 +2,7 @@ export type LaunchPlatform = 'windows' | 'linux'
 export type LaunchClient = { id: string; label: string; platform: LaunchPlatform }
 export type LaunchTarget = 'local' | 'remote'
 export type LaunchHostStatus = { supported: boolean; platform: string; deployment: string; reason: string }
-export type LaunchMode = 'switch_and_restart' | 'switch_only' | 'restart_only'
+export type LaunchMode = 'switch_and_restart' | 'switch_only' | 'restart_only' | 'isolated_instance'
 export type LaunchSelection = { provider: string; account: string; client: string }
 export type LaunchPhase = 'awaiting_confirmation' | 'preparing' | 'closing' | 'writing' | 'reloading' | 'starting' | 'started' | 'switched' | 'committed' | 'failed' | 'canceled' | 'restored' | 'recovery_required'
 export type LaunchProxy = {
@@ -28,6 +28,12 @@ export type LaunchLocalProxyOption = {
   resolved: { protocol?: string; host?: string; port?: number | null; label?: string } | null
   resolveError: string | null
 }
+export type LaunchWarningAction = 'relogin'
+export type LaunchWarning = {
+  code: string
+  message: string
+  action?: LaunchWarningAction
+}
 export type LaunchResult = {
   intent: string
   provider: string
@@ -45,6 +51,7 @@ export type LaunchResult = {
   hotSwitch: boolean
   switchOnly: boolean
   proxy: LaunchProxy
+  warnings: LaunchWarning[]
   executable: string
   resources: Array<{ id: string; label: string; location: string }>
   backup: string | null
@@ -53,7 +60,18 @@ export type LaunchResult = {
   canRestore: boolean
   canRetryStart: boolean
 }
-export type LaunchSettings = { provider: string; client: string; path: string; args: string; switchOnly: boolean; detected: string | null; error: string | null; revision: string }
+export type LaunchSettings = {
+  provider: string
+  client: string
+  path: string
+  args: string
+  switchOnly: boolean
+  isolatedSupported?: boolean
+  isolatedRunning?: boolean
+  detected: string | null
+  error: string | null
+  revision: string
+}
 export type LaunchPendingRecovery = { backup: string; provider: string; account: string; client: string; label: string; executable: string }
 export type LaunchRequest = <T>(method: 'GET' | 'POST' | 'PATCH', path: string, body?: unknown, options?: { retry: 'never' }) => Promise<T>
 export type LaunchTranslate = (key: string, vars?: Record<string, string | number>) => string
@@ -61,7 +79,7 @@ export type LaunchTranslate = (key: string, vars?: Record<string, string | numbe
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value)
 const string = (value: unknown, maximum = 4096): value is string => typeof value === 'string' && value.length <= maximum && !/[\u0000-\u001f\u007f]/.test(value)
 const phases: readonly string[] = ['awaiting_confirmation', 'preparing', 'closing', 'writing', 'reloading', 'starting', 'started', 'switched', 'committed', 'failed', 'canceled', 'restored', 'recovery_required']
-const modes: readonly LaunchMode[] = ['switch_and_restart', 'switch_only', 'restart_only']
+const modes: readonly LaunchMode[] = ['switch_and_restart', 'switch_only', 'restart_only', 'isolated_instance']
 
 export function launchClients(raw: unknown, provider: string, platform?: string): LaunchClient[] {
   if (!object(raw) || !object(raw[provider])) return []
@@ -104,12 +122,25 @@ export function readLaunchResult(raw: unknown): LaunchResult {
   const mode: LaunchMode = raw.mode === undefined
     ? 'switch_and_restart'
     : (modes.includes(raw.mode as LaunchMode) ? raw.mode as LaunchMode : (() => { throw new Error('本机启动状态返回格式无效') })())
-  return { ...(raw as unknown as LaunchResult), mode }
+  let warnings: LaunchWarning[] = []
+  if (raw.warnings !== undefined) {
+    if (!Array.isArray(raw.warnings) || raw.warnings.length > 8) throw new Error('本机启动状态返回格式无效')
+    warnings = raw.warnings.map(item => {
+      if (!object(item) || !string(item.code, 64) || !string(item.message, 512)) throw new Error('本机启动状态返回格式无效')
+      if (item.action !== undefined && item.action !== null && item.action !== 'relogin') throw new Error('本机启动状态返回格式无效')
+      return item.action === 'relogin'
+        ? { code: item.code, message: item.message, action: 'relogin' as const }
+        : { code: item.code, message: item.message }
+    })
+  }
+  return { ...(raw as unknown as LaunchResult), mode, warnings }
 }
 
 export function readLaunchSettings(raw: unknown, selection: LaunchSelection): LaunchSettings {
   if (!object(raw) || raw.provider !== selection.provider || raw.client !== selection.client || !string(raw.path, 2048)
     || !string(raw.args, 1024) || typeof raw.switchOnly !== 'boolean'
+    || raw.isolatedSupported !== undefined && typeof raw.isolatedSupported !== 'boolean'
+    || raw.isolatedRunning !== undefined && typeof raw.isolatedRunning !== 'boolean'
     || raw.detected !== null && !string(raw.detected, 2048) || raw.error !== null && !string(raw.error)
     || !string(raw.revision, 64) || !/^[a-f0-9]{64}$/.test(raw.revision)) throw new Error('本机客户端设置返回格式无效')
   return raw as unknown as LaunchSettings

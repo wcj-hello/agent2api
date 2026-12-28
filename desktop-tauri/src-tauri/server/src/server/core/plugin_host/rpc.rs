@@ -47,6 +47,35 @@ use super::errors::strict;
 #[path = "rpc_images.rs"]
 mod images;
 
+/// 过滤插件返回的 `until`：若恰好是当前北京自然日的次日零点（`00:00:00`），
+/// 说明平台按自然日重置而非真正的滚动冷却窗口，按普通每日签到处理以避免零点扎堆。
+fn effective_rolling_until(now_ms: i64, raw_until: Option<i64>, is_wasm: bool) -> Option<i64> {
+    let max_span_ms = if is_wasm { 366 } else { 7 } * 86_400_000;
+    let until = raw_until.filter(|until| *until > now_ms && *until <= now_ms + max_span_ms)?;
+    if crate::server::core::beijing::is_next_day_midnight(now_ms, until) {
+        return None;
+    }
+    Some(until)
+}
+
+/// 归一化插件 `details.dailyCheckin`：若把次日北京时间零点标成了 `kind: "rolling"`，
+/// 去掉 `kind`/`until` 使其回到普通自然日签到口径。
+fn normalize_daily_checkin_state(now_ms: i64, state: &Value) -> Value {
+    let mut normalized = state.clone();
+    let Some(obj) = normalized.as_object_mut() else {
+        return normalized;
+    };
+    let anchor_ms = obj.get("at").and_then(Value::as_i64).filter(|at| *at > 0).unwrap_or(now_ms);
+    let is_midnight_rolling = obj.get("kind").and_then(Value::as_str) == Some("rolling")
+        && obj.get("until").and_then(Value::as_i64)
+            .is_some_and(|until| crate::server::core::beijing::is_next_day_midnight(anchor_ms, until));
+    if is_midnight_rolling {
+        obj.remove("kind");
+        obj.remove("until");
+    }
+    normalized
+}
+
 #[cfg(test)]
 #[path = "rpc_tests.rs"]
 mod tests;
@@ -165,7 +194,10 @@ pub struct RpcAdapter {
     binding: Option<Arc<tokio::sync::OnceCell<RpcAdapter>>>,
     /// 握手时取回的能力位（本地缓存）。
     capabilities: proto::Capabilities,
+    /// 握手时取回的完整只读元数据（热更新切换期间仍供注册表读取，避免能力位断档）。
+    provider_info: Arc<proto::ProviderInfo>,
     web_tool_emulation: bool,
+    web_tool_fallback: Option<crate::server::core::upstream::web_tools::Profile>,
     image_generation: bool,
     account_user_agent: bool,
     sms_login: bool,
@@ -192,6 +224,11 @@ impl RpcAdapter {
         host: Arc<Host>,
         info: proto::ProviderInfo,
     ) -> Self {
+        let web_tool_fallback = info.default_models.iter()
+            .find(|model| model["isDefault"] == true)
+            .and_then(crate::server::core::upstream::web_tools::Profile::from_model)
+            .or_else(|| info.default_models.iter()
+                .find_map(crate::server::core::upstream::web_tools::Profile::from_model));
         Self {
             id: leak_str(id),
             label: leak_str(info.label.clone()),
@@ -202,17 +239,27 @@ impl RpcAdapter {
             host,
             lease: None,
             binding: None,
-            web_tool_emulation: info.default_models.iter()
-                .any(|model| crate::server::core::upstream::web_tools::Profile::from_model(model).is_some()),
-            capabilities: info.capabilities,
+            web_tool_emulation: web_tool_fallback.is_some(),
+            web_tool_fallback,
+            capabilities: info.capabilities.clone(),
             image_generation: false,
             image_editing: false,
-            image_models: info.default_models.into_iter()
-                .filter(crate::server::core::providers::images::model_is_image).collect(),
+            image_models: info.default_models.iter()
+                .filter(|model| crate::server::core::providers::images::model_is_image(model))
+                .cloned().collect(),
             web_search: None,
-            refusal_finishes: leak_slice(info.refusal_finishes),
-            refusal_markers: leak_slice(info.refusal_markers),
+            refusal_finishes: leak_slice(info.refusal_finishes.clone()),
+            refusal_markers: leak_slice(info.refusal_markers.clone()),
+            provider_info: Arc::new(info),
         }
+    }
+
+    pub(super) fn provider_info(&self) -> proto::ProviderInfo {
+        (*self.metadata().provider_info).clone()
+    }
+
+    pub(super) fn supports_daily_activity(&self) -> bool {
+        super::is_daily_activity_provider(&self.metadata().provider_info)
     }
 
     pub(super) fn configure_script_execution(&mut self, account_user_agent: bool, stop_on_error: bool) {
@@ -313,7 +360,7 @@ impl RpcAdapter {
         // 脚本签到可包含多步领取与对话任务，不能套用单次网络请求的两分钟预算。
         let timeout = if self.host.options.script && method == proto::methods::gateway::CHECKIN_CLAIM {
             Duration::from_secs(600)
-        } else if self.host.options.wasm.is_some() && self.id == "workbuddy-intl"
+        } else if self.host.options.wasm.is_some() && self.metadata().supports_daily_activity()
             && method == proto::methods::gateway::ADMIN_ACTION && params["action"] == "activity.run" {
             Duration::from_secs(60)
         } else { NETWORK_TIMEOUT };
@@ -408,7 +455,7 @@ impl RpcAdapter {
             "provider": self.id,
             "method": "browser",
             "proxy": options.get("proxy").cloned().unwrap_or(Value::Null),
-            "proxy_override": options.get("proxy").is_some_and(Value::is_null),
+            "proxy_override": options.get("proxy_override").and_then(Value::as_bool).unwrap_or(false),
             "payload": options,
         });
         // 直接授权入口可能先向上游注册 OAuth 客户端，使用网络请求超时。
@@ -460,6 +507,89 @@ impl RpcAdapter {
 }
 
 /// 控制面与 head 前的会话错误共用同一解码，不靠文案猜分类。
+fn known_resource_limit_message(message: &str) -> Option<&'static str> {
+    match message {
+        "Wasm 插件计算额度耗尽" => Some("Wasm 插件计算额度耗尽"),
+        "Wasm 插件执行栈溢出" => Some("Wasm 插件执行栈溢出"),
+        "Wasm 插件内存超限" => Some("Wasm 插件内存超限"),
+        "Wasm 插件表容量超限" => Some("Wasm 插件表容量超限"),
+        "Wasm 插件共享内存预算超限" => Some("Wasm 插件共享内存预算超限"),
+        "运行内存预算不足，未继续分配资源" => Some("运行内存预算不足，未继续分配资源"),
+        "插件调用次数超出上限" => Some("插件调用次数超出上限"),
+        "插件临时状态超过容量限制" => Some("插件临时状态超过容量限制"),
+        "单次调用协议转换器超过 8 个" => Some("单次调用协议转换器超过 8 个"),
+        "协议转换输入分片超过 64 KiB" => Some("协议转换输入分片超过 64 KiB"),
+        "单个协议转换流输入超过 64 MiB 限制" => Some("单个协议转换流输入超过 64 MiB 限制"),
+        "协议转换单个事件超过 1 MiB 限制" => Some("协议转换单个事件超过 1 MiB 限制"),
+        "协议转换结果超过 4 MiB 限制" => Some("协议转换结果超过 4 MiB 限制"),
+        "单次调用资源数量超过 16 个" => Some("单次调用资源数量超过 16 个"),
+        "宿主入场图片超过资源数量或字节上限" => Some("宿主入场图片超过资源数量或字节上限"),
+        "单次调用资源总量超过 128 MiB" => Some("单次调用资源总量超过 128 MiB"),
+        "单次调用公共图片下载累计超过 64 MiB" => Some("单次调用公共图片下载累计超过 64 MiB"),
+        "公共图片超过单图 32 MiB、累计 64 MiB 或资源总量 128 MiB 限制" => {
+            Some("公共图片超过单图 32 MiB、累计 64 MiB 或资源总量 128 MiB 限制")
+        }
+        "内联图片超过单图 32 MiB 资源上限或内容为空" => Some("内联图片超过单图 32 MiB 资源上限或内容为空"),
+        "GIF 块数量超过本地安全处理上限，未登记资源" => Some("GIF 块数量超过本地安全处理上限，未登记资源"),
+        "单次最多接受 50 张图片，未继续准备" => Some("单次最多接受 50 张图片，未继续准备"),
+        "本次入场最多 15 张内联图片；原 16 个资源槽保留一个，未提高上限" => {
+            Some("本次入场最多 15 张内联图片；原 16 个资源槽保留一个，未提高上限")
+        }
+        "内联图片累计超过 64 MiB 资源上限" => Some("内联图片累计超过 64 MiB 资源上限"),
+        "请求嵌套超过图片入场安全上限" => Some("请求嵌套超过图片入场安全上限"),
+        "请求条目超过图片入场安全上限" => Some("请求条目超过图片入场安全上限"),
+        "图片资源化后其余请求内容与调用信封仍超过 128 MiB，请缩短非图片内容" => {
+            Some("图片资源化后其余请求内容与调用信封仍超过 128 MiB，请缩短非图片内容")
+        }
+        other if other == crate::server::core::protocol::LINE_TOO_LONG_MESSAGE => {
+            Some(crate::server::core::protocol::LINE_TOO_LONG_MESSAGE)
+        }
+        _ => None,
+    }
+}
+
+fn sanitize_resource_limit_detail(raw: &str) -> Option<String> {
+    let mut cleaned = String::new();
+    let mut prev_space = true;
+    let mut chars = 0usize;
+    for ch in raw.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            if !prev_space && chars < 160 {
+                cleaned.push(' ');
+                chars += 1;
+                prev_space = true;
+            }
+            continue;
+        }
+        if chars >= 160 {
+            cleaned.push('…');
+            break;
+        }
+        cleaned.push(ch);
+        chars += 1;
+        prev_space = false;
+    }
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() { None } else { Some(trimmed.to_string()) }
+}
+
+fn resource_limit_message(provider: &str, method: &str, raw: &str) -> String {
+    if let Some(known) = known_resource_limit_message(raw) {
+        return known.to_string();
+    }
+    if let Some(detail) = sanitize_resource_limit_detail(raw) {
+        crate::server::logging::log_with_level(
+            "[Plugin]",
+            &format!("插件运行资源超限 provider={provider} method={method} detail={detail}"),
+            "warn",
+        );
+        if !strict::applies(provider) {
+            return format!("插件运行资源已达上限：{detail}");
+        }
+    }
+    "插件运行资源已达上限，未继续处理请求".to_string()
+}
+
 pub(super) fn rpc_error(provider: &str, error: proto::WireError, method: &str) -> GatewayError {
     if error.code.as_deref() == Some("plugin_busy") {
         let (message, reason, retry_after) = crate::server::core::runtime_capacity::classify_busy_message(&error.message);
@@ -474,14 +604,7 @@ pub(super) fn rpc_error(provider: &str, error: proto::WireError, method: &str) -
         return GatewayError::with_status(413, error.message).with_code("plugin_request_too_large");
     }
     if error.code.as_deref() == Some("plugin_resource_limit") {
-        let message = match error.message.as_str() {
-            "Wasm 插件计算额度耗尽" => "Wasm 插件计算额度耗尽",
-            "Wasm 插件执行栈溢出" => "Wasm 插件执行栈溢出",
-            "Wasm 插件内存超限" => "Wasm 插件内存超限",
-            "Wasm 插件表容量超限" => "Wasm 插件表容量超限",
-            "Wasm 插件共享内存预算超限" => "Wasm 插件共享内存预算超限",
-            _ => "插件运行资源已达上限，未继续处理请求",
-        };
+        let message = resource_limit_message(provider, method, &error.message);
         return GatewayError::with_status(503, message).with_code("plugin_resource_limit");
     }
     if strict::applies(provider) { return strict::wire_error(provider, &error, method); }
@@ -641,14 +764,22 @@ impl ProviderAdapter for RpcAdapter {
         self.metadata().web_search.clone()
     }
 
-    fn forwards_images(&self) -> bool { self.metadata().host.options.wasm.is_some() }
+    fn forwards_images(&self) -> bool {
+        self.metadata().host.options.wasm.is_some() || self.metadata().host.options.script
+    }
 
     fn forward_images<'a>(
         &'a self, account_id: &'a str, body: &'a Value, client_headers: &'a HeaderMap,
         proxy: Option<ResolvedProxy>, operation: crate::server::core::providers::images::ImageOperation,
         telemetry: &'a Arc<RequestTelemetry>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<ForwardOutcome, GatewayError>> + Send + 'a>> {
-        Box::pin(async move { self.wasm_images(account_id, body, client_headers, proxy, operation, telemetry).await })
+        Box::pin(async move {
+            if self.metadata().host.options.script {
+                self.script_images(account_id, body, client_headers, proxy, operation, telemetry).await
+            } else {
+                self.wasm_images(account_id, body, client_headers, proxy, operation, telemetry).await
+            }
+        })
     }
 
     fn build_image_request_async<'a>(
@@ -969,8 +1100,10 @@ impl ProviderAdapter for RpcAdapter {
         self.metadata().capabilities.anonymous_default_session
     }
 
+    /// 账号设置已明确区分「系统代理」（缺省/null）与「直连」（source=direct）；
+    /// 未配独立代理且未显式选直连时，插件统一跟随系统代理，不再被旧插件的默认 false 降级为直连。
     fn system_proxy_when_unset(&self) -> bool {
-        self.metadata().capabilities.system_proxy_when_unset
+        true
     }
 
     fn refresh_uses_account(&self) -> bool {
@@ -1140,13 +1273,13 @@ impl ProviderAdapter for RpcAdapter {
                 params["provider"] = Value::String(self.id.into());
                 return self.network(action, params).await;
             }
-            let activity = self.id == "workbuddy-intl" && action == "activity.run"
+            let activity = self.metadata().supports_daily_activity() && action == "activity.run"
                 && payload.get("mode").and_then(Value::as_str) != Some("claim");
             let mut activity_payload = payload.clone();
             let access = if activity {
-                let (models, identity) = crate::server::core::billing::keepalive::authorized_models()?;
+                let (models, identity) = crate::server::core::billing::keepalive::authorized_models_for(self.id)?;
                 activity_payload["models"] = serde_json::json!(models);
-                let name = crate::server::core::billing::keepalive::account_name(store, account_id);
+                let name = crate::server::core::billing::keepalive::account_name_for(store, self.id, account_id);
                 Some((identity, name))
             } else { None };
             let mut params = self.with_account(account_id);
@@ -1156,7 +1289,15 @@ impl ProviderAdapter for RpcAdapter {
                 if account_id.is_empty() && action.starts_with("login.") {
                     if let Some(proxy) = payload.get("proxy") {
                         object.insert("proxy".into(), proxy.clone());
-                        object.insert("proxy_override".into(), Value::Bool(proxy.is_null()));
+                        object.insert(
+                            "proxy_override".into(),
+                            Value::Bool(
+                                payload
+                                    .get("proxy_override")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false),
+                            ),
+                        );
                     }
                 }
             }
@@ -1174,7 +1315,7 @@ impl ProviderAdapter for RpcAdapter {
                 error
             });
             if let Some((identity, name)) = access {
-                crate::server::core::billing::keepalive::record_activity(account_id, &name, started_at, &result, identity);
+                crate::server::core::billing::keepalive::record_activity_for(self.id, account_id, &name, started_at, &result, identity);
             }
             result
         })
@@ -1358,7 +1499,11 @@ impl ProviderAdapter for RpcAdapter {
             super::wasm::catalog::ensure(self, account_id, body["model"].as_str().unwrap_or("")).await?;
             let execution = self.execution().await?;
             let prepared_tools = if execution.web_tool_emulation {
-                crate::server::core::upstream::web_tools::prepare(body, &execution.list_models())?
+                crate::server::core::upstream::web_tools::prepare(
+                    body,
+                    &execution.list_models(),
+                    execution.web_tool_fallback.as_ref(),
+                )?
             } else { None };
             let (body, tool_context) = match &prepared_tools {
                 Some(prepared) => (&prepared.body, prepared.context.is_some()),
@@ -1413,7 +1558,7 @@ impl ProviderAdapter for RpcAdapter {
             let strict = strict::applies(self.id);
             let mut params = Value::Object(params);
             // 不先降格proxy再apply；兼容JSON和可信来源使用同一次完整路径选择。
-            super::account_egress::apply_conversation(&mut params, proxy)?;
+            super::account_egress::apply_conversation(&mut params, proxy, !self.system_proxy_when_unset())?;
             let opening_call = async {
                 match trusted_call {
                     Some(call) => host.open_wasm_conversation(params, call).await,
@@ -1532,7 +1677,16 @@ impl ProviderAdapter for RpcAdapter {
                         }
                         let status = failure.status_code as u16;
                         let class = self.classify_error_async(status, &detail).await;
-                        let mut classified = conversation_error(status, class, &detail);
+                        let mut classified = conversation_error(status, class.clone(), &detail);
+                        if matches!(class, UpstreamErrorClass::Fatal { .. })
+                            && failure.code.as_deref().is_some_and(|c| matches!(
+                                c,
+                                "account_model_unavailable" | "account_model_permissions_unknown" | "model_not_available_for_account"
+                            ))
+                            && !failure.message.trim().is_empty()
+                        {
+                            classified.message = failure.message.clone();
+                        }
                         classified.code = failure.code;
                         classified = classified.with_optional_code(failure.upstream_code);
                         classified.plugin_metadata = failure.plugin_metadata;
@@ -1939,10 +2093,10 @@ impl ProviderAdapter for RpcAdapter {
                 self.call(proto::methods::gateway::CHECKIN_CLAIM, params, timeout).await?
             };
             let retry_at = value.get("retryAt").cloned();
-            let checkin_until = (self.host.options.script || self.host.options.wasm.is_some()).then(|| value.get("until").and_then(Value::as_i64))
-                .flatten().filter(|until| *until > crate::server::logging::now_ms()
-                    && *until <= crate::server::logging::now_ms()
-                        + if self.host.options.wasm.is_some() { 366 } else { 7 } * 86_400_000);
+            let checkin_now = crate::server::logging::now_ms();
+            let checkin_until = (self.host.options.script || self.host.options.wasm.is_some())
+                .then(|| effective_rolling_until(checkin_now, value.get("until").and_then(Value::as_i64), self.host.options.wasm.is_some()))
+                .flatten();
             let details = value.get("details").cloned();
             let catalog = value.get("catalog").cloned();
             let refresh_catalog = value.get("catalogRefreshRequired").and_then(Value::as_bool) == Some(true);
@@ -2016,8 +2170,9 @@ impl ProviderAdapter for RpcAdapter {
                         }
                     }
                     if let Some(state) = details.get("dailyCheckin").filter(|state| state.is_object()) {
-                        claim["dailyCheckin"] = state.clone();
-                        if let Err(message) = store.plugin_set_ledger(account_id, "dailyCheckin", state) {
+                        let normalized = normalize_daily_checkin_state(checkin_now, state);
+                        claim["dailyCheckin"] = normalized.clone();
+                        if let Err(message) = store.plugin_set_ledger(account_id, "dailyCheckin", &normalized) {
                             crate::server::logging::verbose("[Checkin]", &message);
                         }
                     }
@@ -2274,7 +2429,9 @@ impl RpcAdapter {
         let bounded = strict || self.host.options.wasm.is_some() || tool_context.is_some();
         let failure = bounded.then(|| Arc::new(std::sync::Mutex::new(None)));
         let private_failure = strict.then(|| Arc::new(std::sync::Mutex::new(None)));
-        let source = super::RpcStream::with_pending(
+        let peek_initial_error =
+            stream && !strict && !workbuddy && tool_context.is_none() && (200..300).contains(&status);
+        let mut source = super::RpcStream::with_pending_deferred(
             self.id,
             self.host.clone(),
             id,
@@ -2284,8 +2441,18 @@ impl RpcAdapter {
             failure.clone(),
             private_failure.clone(),
             lease,
+            peek_initial_error,
         ).with_conversation(if stream { conversation.take() } else { None })
             .with_workbuddy(workbuddy_failure);
+        if peek_initial_error {
+            if let Err(error) = source.peek_initial_inband_error().await {
+                drop(source);
+                if telemetry.is_cancelled() {
+                    return Err(crate::server::core::upstream::cancellation::cancelled_error());
+                }
+                return Err(self.classify_inband_stream_error(error).await);
+            }
+        }
         let source: futures::stream::BoxStream<'static, Result<bytes::Bytes, std::io::Error>> = Box::pin(source);
         let has_tool_emulation = tool_context.is_some();
         let source = match tool_context {
@@ -2344,17 +2511,9 @@ impl RpcAdapter {
                     return Err(super::errors::workbuddy_stream::started(error));
                 }
                 if !strict {
-                    let status = u16::try_from(error.status_code).unwrap_or(502);
-                    let mut detail = serde_json::json!({ "message": error.message, "code": error.code });
-                    if let Some(reset_at) = error.code.as_deref().and_then(|code| code.strip_prefix("provider_http:"))
-                        .and_then(|metadata| serde_json::from_str::<Value>(metadata).ok())
-                        .and_then(|metadata| metadata["resetAt"].as_i64()) {
-                        detail["resetAt"] = Value::from(reset_at);
-                    }
-                    let class = self.classify_error_async(status, &detail).await;
-                    let mut classified = conversation_error(status, class, &detail);
-                    classified.code = Some("plugin_response_started".into());
-                    return Err(classified);
+                    // 标记响应已开始以禁止同请求重放/换号，但保留真实错误码以便编排层执行账号冷却/降级结算。
+                    telemetry.note_transport_frame();
+                    return Err(self.classify_inband_stream_error(error).await);
                 }
                 let private = private_failure.and_then(|slot| {
                     let mut guard = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -2382,6 +2541,52 @@ impl RpcAdapter {
         }
 
         Ok(ForwardOutcome::Stream { status, stream: Box::new(source) })
+    }
+
+    async fn classify_inband_stream_error(&self, error: GatewayError) -> GatewayError {
+        let status = u16::try_from(error.status_code).unwrap_or(502);
+        let mut detail = serde_json::json!({
+            "message": error.message,
+            "code": error.code,
+            "providerCode": error.code,
+            "upstreamCode": error.upstream_code,
+        });
+        if let Some(meta) = &error.plugin_metadata {
+            if let Some(reset_at) = meta.reset_at {
+                detail["resetAt"] = Value::from(reset_at);
+            }
+            if let Some(scope) = &meta.credential_scope {
+                detail["credentialScope"] = Value::String(scope.clone());
+            }
+            if let Some(code) = &meta.provider_code {
+                detail["providerCode"] = Value::String(code.clone());
+            }
+        }
+        if let Some(reset_at) = error
+            .code
+            .as_deref()
+            .and_then(|code| code.strip_prefix("provider_http:"))
+            .and_then(|metadata| serde_json::from_str::<Value>(metadata).ok())
+            .and_then(|metadata| metadata["resetAt"].as_i64())
+        {
+            detail["resetAt"] = Value::from(reset_at);
+        }
+        if let Some(secs) = error.retry_after_secs {
+            detail["retryAfterSecs"] = Value::from(secs);
+        }
+        let class = self.classify_error_async(status, &detail).await;
+        let mut classified = conversation_error(status, class, &detail);
+        classified = classified.with_optional_code(error.upstream_code);
+        if classified.code.is_none() {
+            classified.code = error.code;
+        }
+        if classified.plugin_metadata.is_none() {
+            classified.plugin_metadata = error.plugin_metadata;
+        }
+        if classified.retry_after_secs.is_none() {
+            classified.retry_after_secs = error.retry_after_secs;
+        }
+        classified
     }
 }
 
@@ -2649,4 +2854,72 @@ fn headers_json(headers: &HeaderMap) -> Value {
         }
     }
     Value::Object(map)
+}
+
+#[cfg(test)]
+mod rolling_until_tests {
+    use super::*;
+
+    #[test]
+    fn effective_rolling_until_ignores_next_beijing_midnight() {
+        let now_ms = chrono::DateTime::parse_from_rfc3339("2026-12-17T16:56:00+08:00")
+            .unwrap()
+            .timestamp_millis();
+        let next_midnight_ms = chrono::DateTime::parse_from_rfc3339("2026-12-18T00:00:00+08:00")
+            .unwrap()
+            .timestamp_millis();
+        let rolling_24h_ms = chrono::DateTime::parse_from_rfc3339("2026-12-18T16:56:00+08:00")
+            .unwrap()
+            .timestamp_millis();
+
+        assert_eq!(effective_rolling_until(now_ms, Some(next_midnight_ms), false), None);
+        assert_eq!(effective_rolling_until(now_ms, Some(next_midnight_ms), true), None);
+        assert_eq!(
+            effective_rolling_until(now_ms, Some(rolling_24h_ms), false),
+            Some(rolling_24h_ms)
+        );
+        assert_eq!(
+            effective_rolling_until(now_ms, Some(rolling_24h_ms), true),
+            Some(rolling_24h_ms)
+        );
+    }
+
+    #[test]
+    fn normalize_daily_checkin_state_strips_midnight_rolling_marker() {
+        let at_ms = chrono::DateTime::parse_from_rfc3339("2026-12-17T08:30:00+08:00")
+            .unwrap()
+            .timestamp_millis();
+        let next_midnight_ms = chrono::DateTime::parse_from_rfc3339("2026-12-18T00:00:00+08:00")
+            .unwrap()
+            .timestamp_millis();
+        let rolling_24h_ms = chrono::DateTime::parse_from_rfc3339("2026-12-18T08:30:00+08:00")
+            .unwrap()
+            .timestamp_millis();
+
+        let midnight_state = serde_json::json!({
+            "at": at_ms,
+            "kind": "rolling",
+            "until": next_midnight_ms,
+            "completed": true,
+            "completedCount": 1,
+            "totalCount": 1,
+            "sourcesComplete": true,
+        });
+        let normalized = normalize_daily_checkin_state(at_ms, &midnight_state);
+        assert!(normalized.get("kind").is_none());
+        assert!(normalized.get("until").is_none());
+
+        let rolling_state = serde_json::json!({
+            "at": at_ms,
+            "kind": "rolling",
+            "until": rolling_24h_ms,
+            "completed": true,
+            "completedCount": 1,
+            "totalCount": 1,
+            "sourcesComplete": true,
+        });
+        let kept = normalize_daily_checkin_state(at_ms, &rolling_state);
+        assert_eq!(kept.get("kind").and_then(Value::as_str), Some("rolling"));
+        assert_eq!(kept.get("until").and_then(Value::as_i64), Some(rolling_24h_ms));
+    }
 }

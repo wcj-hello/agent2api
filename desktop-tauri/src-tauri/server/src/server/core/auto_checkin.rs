@@ -5,6 +5,8 @@
 //! 尚未执行的账号，不提前执行未来安排。执行前落账号尝试标记，避免中途退出后重复主轮。
 //! 各提供商的专属窗口、补签点与活动重试分别计算，配置与 CRUD 在 `core::checkin_schedules`。
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -36,129 +38,6 @@ pub fn default_time() -> String {
     DEFAULT_TIME.to_string()
 }
 
-/// 可勾选的签到提供商（界面上的复选框）。默认全选。
-///
-///   - **WorkBuddy 国内版**：腾讯的每日签到接口；
-///   - **WorkBuddy 国际版**：每日活跃任务（活动探测 + 条件领取 + 免费模型保活，
-///     `billing::activity` 的 `workbuddy_daily_activity`）。国际版没有国内版的
-///     普通签到接口，但上游客户端把这条活跃链接在同一个每日调度上 —— 保活的
-///     成功不落 `checkinAt`、单独统计在 `active`；免费模型链可在签到中心自定义
-///     （`billing::keepalive`）。
-///   - **小浣熊**：「桌面登录积分」链路（实现已搬到插件）；
-///     首次登录奖励（电脑端 / 手机端各一条端点）是一次性新手福利，不在这条
-///     每日链路里（插件的 `raccoon::onboarding`，挂新手任务分组）；
-///   - **AutoClaw 国内版 / 国际版**：通用任务接口的 `daily_signin` 任务
-///     （实现已搬到插件）。两个地区**都支持** —— 任务接口在两地是同一套路径、
-///     同一套任务 id，只是站点不同（已实测），因此两家都列进来；地区由
-///     `billing::checkin` 按账号的 provider 分流到插件。
-///   - **Qoder 中国版**：活动（campaign）领取链路（`providers::qoder::checkin`）。
-///     Free 套餐账号也可能没有被下发活动（实测如此），那种情况实现返回一条
-///     中性结果（「当前没有可领取的签到活动」），不算失败。
-///   - **Qoder 国际版**（2026-10，issue #140）：同一条 campaign 链路，但上游
-///     **只对带设备风控头的请求**下发「每天领 100 Credits」—— 风控身份由本机
-///     Qoder 客户端 / qodercli 的 UMID 组件生成（`providers::qoder::risk`），
-///     Linux/Docker 可一键安装组件。缺组件时得到的是明确的说明而不是报错
-///     （也不落当日台账，第二天组件就位后照常领）。
-///   - **Trae**：SOLO 的 `checkin_credits` 领取（实现已搬到提供商插件）。
-///     加它不是因为"别家有"，而是这条链**有钱**：SOLO 转积分制后，模型调用花的
-///     正是签到钱包那份积分，不签就是每天白丢一笔额度。它的风险不在"该不该签"
-///     而在"怎么签"：设备号每轮全新（复用是风控可疑项）、请求体恒空对象、
-///     claim 的 `code:0` 要用同设备号回查确认（幂等假成功）。三条都在那个
-///     模块里钉着。⚠️ 本清单同时是**缺省全选**的来源：老配置的 `autoCheckin`
-///     里没有 `providers` 字段时，读出来就是"包括 trae"——上线后第二天零点
-///     就会多发一轮签到请求。不想要就在签到中心「自动签到」里取消勾选。
-///   - **Loomy**：**没有独立签到接口** —— 它的「每日赠送积分」由每日首次登录
-///     触发刷新（`POST /api/v1/points/first-login`，见 `providers::loomy::checkin`）。
-///     自动签到对它就是每天替账号打一次这个接口，长期不登录的账号也能把
-///     赠送积分续上。
-///   - **KukuAI**：「免费领积分」活动的每日任务（每日登录 / 完成一次对话，
-///     `freepoint/taskComplete`，见 `providers::kuku::checkin`）。接口幂等，
-///     重复领取只返回 reward_point=0；业务会话由换发的 genflowpro STOKEN
-///     保障（`kuku::engine`）。
-///   - **OfficeAce 果办**：**一次调用**领当天全部奖励（每日签到 + 一次性新人礼
-///     是同一条上游动作）。实现已搬到提供商插件，幂等由上游保证。
-///   - **CodeArts**：当日**ops 福利**（实现已搬到插件，`checkin.claim` 走
-///     `welfare.claim`）。它与别家的形态差别最大（三个接口、两套状态、一个
-///     幂等键），所以 2026-10 之前一直**不进**这条链、只在签到中心留一颗手动
-///     「领福利」按钮；按用户要求纳入本链后，它就是那一家账号的「签到」。
-///     ⚠️ 「暂无可领取活动 / 等待重试」是**中性未领取**（不落当日台账，定时链
-///     稍后重试），不是失败 —— `claim_pending` 认这两个文案。
-///   - **ModelScope 国内版 / 国际版**：**没有独立签到接口** —— 调一次登录信息
-///     接口（`GET /api/v1/users/login/info`）**本身就触发当日魔粒签到**（幂等），
-///     见 `providers::modelscope::checkin`。两个站点各打各的网页站，令牌不通用
-///     （打错得 401）。链路依据是 CPA 的 `modelscope-ratelimit` 插件源码，
-///     2026-10 实测复核。
-///
-/// 这是「有签到或每日活跃任务」的清单，不是「有积分概念」的清单：CatPaw 有积分
-/// 查询但没有签到，因此不在此列 —— 它的账号在批量签到里被算作 `skipped`。
-/// ZCode 每日赠送套餐活动已下架，也已从每日签到清单中移除。
-/// 加一家之前先确认它的签到链路真的存在（一个点了必然报错的复选框比没有更糟）。
-pub const CHECKIN_PROVIDERS: [&str; 17] = [
-    "workbuddy",
-    "workbuddy-intl",
-    "raccoon",
-    "autoclaw",
-    "autoclaw-intl",
-    "qoder",
-    "qoder-intl",
-    "trae",
-    "loomy",
-    "kuku",
-    "officeace",
-    // 追加在**末尾**：这个数组的顺序就是界面复选框与签到中心分组行的顺序，
-    // 插在中间会让所有存量用户的清单顺序变一下（没有功能影响，但没必要动）。
-    "codearts",
-    // 智谱清言：「每日登录积分」即本家的签到（实现已搬到提供商插件）。
-    // **访客账号不在本链范围内** —— 访客没有积分体系（相关接口对访客一律 401），
-    // 由 `billing::checkin::supports_checkin` 的 `isGuest` 分支排除，改在签到
-    // 中心的「不参与每日签到」里如实说明原因（见那里的说明）。
-    // （id 仍留在这张表里：它是落盘契约，也是「签到范围」的默认清单。）
-    "chatglm",
-    // ModelScope（魔搭）两个站点：签到就是调一次登录信息接口
-    // （`GET {网页站}/api/v1/users/login/info`，调用即触发当日魔粒，幂等），
-    // 链路 2026-10-16 实测存在，见 `providers::modelscope::checkin` 的模块头。
-    // 两个站点各打各的网页站，令牌不通用（打错得 401）。
-    "modelscope",
-    "modelscope-intl",
-    // AtomCode（AtomGit / GitCode）：本家的「签到」是**领取免费 CodingPlan**
-    // （一次性授权，见 `atomcode::checkin` 的模块头）。挂在这里是因为
-    // 「新账号必须领一次」「套餐到期要能续领」两件事都需要一个逐账号、
-    // 每天跑一次的调度与台账 —— 签到链本来就有。
-    "atomcode",
-    // LobsterAI（网易有道「有道龙虾」）：每日活动三步（查活动位 → 取上下文 →
-    // check_in），实测 +100 积分/号/天。幂等靠客户端（idempotencyKey + 上游
-    // 的 `claimedToday` 预检），见 `lobsterai::checkin` 的模块头。
-    "lobsterai",
-];
-
-/// 缺省的签到提供商集合（全选 = **已知**清单，不是「此刻可用」清单）。
-///
-/// 用途有两处，都要求完整：① 定时条目「一个都没勾」时的兜底范围；
-/// ② 存量条目的默认值。执行侧会再按账号过滤（`resolve_checkin_targets`
-/// 只挑 `supports_checkin` 且有凭证的账号），所以多列几家不产生空转。
-/// 界面渲染用 [`available_checkin_providers`]。
-pub fn default_providers() -> Vec<String> {
-    checkin_providers()
-}
-
-/// 当前**实际可用**的签到提供商清单：内置常量表 + 已装入且申报了签到能力的插件家。
-///
-/// ── 为什么插件家不写进 [`CHECKIN_PROVIDERS`] ─────────────────
-/// 那是编译期常量（`PROVIDERS_ADDED_IN` 与 `PROVIDERS_VERSION` 的增量记账
-/// 都建立在它之上），而插件是**运行期**装进来的 —— 写进去就得在每次装包时
-/// 改常量，等于把「用户装了什么」编进发版内容。
-///
-/// ── 插件家追加在末尾 ────────────────────────────────────────
-/// 顺序就是签到中心分组行与勾选框的顺序。内置家的顺序是存量契约（插在中间
-/// 会让所有用户的清单顺序变一下），所以插件家只能排在后面。
-/// `installed_ids()` 已排序，因此同一个包里的多家顺序也稳定。
-///
-/// ── 这是「**已知**清单」，不是「**可用**清单」（别拿它直接渲染）──
-/// 它同时是配置校验的白名单（`normalize_providers`）与保存接口的过滤器。
-/// 那两处**必须**用完整清单：插件卸载后用户存的签到范围要原样保留，
-/// 按「此刻可用」过滤会把读出来的清单塌成空数组，下一次保存就把配置写没了。
-/// 界面渲染（签到中心分组、范围复选框）一律用
-/// [`available_checkin_providers`]。
 /// 某个已安装插件当前是否实际声明支持每日签到：
 /// 优先看 `CheckinInfo.daily`（显式声明了 `daily: false` 的如活动福利/按需任务不进每日签到），
 /// 未声明 `CheckinInfo` 的旧插件回落到 `capabilities.checkin`。
@@ -171,23 +50,35 @@ pub(crate) fn plugin_supports_daily_checkin(id: &str) -> bool {
         == Some(true)
 }
 
-pub fn checkin_providers() -> Vec<String> {
-    let mut list: Vec<String> = CHECKIN_PROVIDERS
-        .iter()
-        .filter(|id| {
-            !crate::server::core::plugin_host::serves_provider(id)
-                || plugin_supports_daily_checkin(id)
-        })
-        .map(|id| id.to_string())
+/// 当前**已知**的每日签到提供商清单：全部已装入且申报支持每日签到的插件 +
+/// 历史记录中保留的插件项（`pluginProvidersSeen`）。
+///
+/// 不再维护编译期写死名单：谁能签到完全由插件握手申报决定。
+/// 排序优先沿用既有注册表展示顺序，其余新插件按原排序排在末尾。
+///
+/// ── 这是「**已知**清单」，不是「**可用**清单」（别拿它直接渲染）──
+/// 它同时是配置校验的白名单与保存接口的过滤器，保留卸载/暂未加载插件的历史项；
+/// 界面渲染（签到中心分组、范围复选框）一律用 [`available_checkin_providers`]。
+pub(crate) fn online_daily_checkin_providers() -> Vec<String> {
+    let mut list: Vec<String> = crate::server::core::plugin_host::installed_ids()
+        .into_iter()
+        .filter(|id| plugin_supports_daily_checkin(id))
         .collect();
-    for id in crate::server::core::plugin_host::installed_ids() {
-        if list.iter().any(|known| known == &id) {
-            continue;
-        }
-        if plugin_supports_daily_checkin(&id) {
-            list.push(id);
-        }
-    }
+    list.sort_by_key(|id| {
+        let idx = crate::server::core::providers::provider_index(id);
+        (idx.is_none(), idx.unwrap_or(usize::MAX))
+    });
+    list
+}
+
+/// 缺省的签到提供商集合（当前已知的全部每日签到插件）。
+/// 界面渲染用 [`available_checkin_providers`]。
+pub fn default_providers() -> Vec<String> {
+    checkin_providers()
+}
+
+pub fn checkin_providers() -> Vec<String> {
+    let mut list = online_daily_checkin_providers();
     let seen = config::with_raw(|raw| {
         raw.get(CONFIG_KEY)
             .and_then(|value| value.get("pluginProvidersSeen"))
@@ -206,8 +97,9 @@ pub fn checkin_providers() -> Vec<String> {
             continue;
         }
         // 已运行且明确关闭每日签到的插件不再沿用历史缓存（避免下架后仍留空条目），
-        // 仅在插件未加载/停用时保留范围设置。
+        // 仅在插件未加载/停用或正在热更新切换时保留范围设置。
         if crate::server::core::plugin_host::serves_provider(&id)
+            && !crate::server::core::plugin_host::is_switching(&id)
             && !plugin_supports_daily_checkin(&id)
         {
             continue;
@@ -290,6 +182,7 @@ pub fn known_schedule_targets() -> Vec<String> {
             continue;
         }
         if crate::server::core::plugin_host::serves_provider(provider)
+            && !crate::server::core::plugin_host::is_switching(provider)
             && !crate::server::core::plugin_host::has_campaign_rewards(provider)
         {
             continue;
@@ -301,67 +194,19 @@ pub fn known_schedule_targets() -> Vec<String> {
     }
     list
 }
-/// ── 为什么需要一个版本号（而不是读的时候无条件补齐）───────────
-/// 「签到范围」是**每条定时条目自己勾的清单**（`checkin_schedules`）。新加进来的
-/// 家不可能出现在存量条目的清单里，而用户的期望是**默认就在范围内** ——
-/// 2026-10 用户明确要求 OfficeAce 果办与 CodeArts 默认开启。可是「每次读都补齐」
-/// 会让这一家的勾选框再也取消不掉（读完就补回来，界面上表现为「取消勾选没反应」）。
-/// 所以补齐只做一次，靠配置里的版本号记账；版本一旦写上去，用户之后再取消勾选
-/// 就真的生效了。执行点见 `checkin_schedules::extend_providers_once`。
-pub const PROVIDERS_VERSION: i64 = 6;
-
-/// 「哪一版加入的家」——条目清单的版本低于它 = 这家还没被提供过 ⇒ 补进去。
-/// 版本 1 = 多条目改造上线时的形态（9 家；`qoder-intl` 由 `normalize_providers`
-/// 的存量兼容规则跟着 `qoder` 带上，不在这里重复登记）。
-/// 版本 3 = 智谱清言；版本 4 = ModelScope 的两个站点与 AtomCode；
-/// 版本 5 = LobsterAI（两条 provider PR 各自用了一个号，合起来取并集）；
-/// 版本 6 曾用于 ZCode 两站点，现已因官方赠送套餐活动下架从签到清单移除。
-const PROVIDERS_ADDED_IN: [(&str, i64); 7] = [
-    ("officeace", 2),
-    ("codearts", 2),
-    ("chatglm", 3),
-    ("modelscope", 4),
-    ("modelscope-intl", 4),
-    ("atomcode", 4),
-    ("lobsterai", 5),
-];
-
-/// 版本 `version` 之后才加入清单的家（按注册顺序）。空数组 = 这一版没有新家，
-/// 或配置比代码还新（装过更新的版本又退回来）——两种情况都只记账、不动清单。
-pub fn providers_added_after(version: i64) -> Vec<String> {
-    CHECKIN_PROVIDERS
-        .iter()
-        .filter(|id| {
-            PROVIDERS_ADDED_IN
-                .iter()
-                .any(|(added, at)| added == *id && *at > version)
-        })
-        .map(|id| id.to_string())
-        .collect()
-}
-
 /// 提供商的展示名（从注册表查，查不到就原样回显 id）。
 ///
 /// 这是**签到语境**的展示名（签到中心的分组、自动签到的提供商勾选共用这一份）。
-/// WorkBuddy 两个地区在注册表里就叫「WorkBuddy 国内版 / 国际版」（拆家后的
-/// 既定口径），签到语境沿用注册名即可 —— 国际版执行的是活跃任务而不是普通
-/// 签到，这件事由签到中心 `PROVIDER_DESC` 的链路说明与它的分组描述讲清楚，
-/// 不在标签里堆字。Qoder 拆家（2026-10）后注册名就是「Qoder 中国版 /
-/// 国际版」，不再需要这里的覆盖。其余几家不需要后缀：小浣熊没有版本区分，
-/// AutoClaw 两地的签到链路都存在且同形 —— 展示名已带「国内版 / 国际版」。
 pub fn provider_label(id: &str) -> String {
     crate::server::core::providers::label_of(id)
 }
 
-/// 归一化配置里的提供商清单：只认 CHECKIN_PROVIDERS 里的 id（去重、保持顺序），
-/// 缺失 / 空数组 / 全是非法值都回落到「全选」—— 旧配置文件里没有这个字段，
-/// 读出来必须是合法的默认行为。
+/// 归一化配置里的提供商清单：只认已知清单里的 id（去重、保持顺序），
+/// 缺失 / 空数组 / 全是非法值都回落到已知清单。
 ///
-/// 存量兼容：Qoder 拆家（2026-10）前的老清单只有 9 项、没有 `qoder-intl`，
-/// 而显式清单不会被「缺啥补啥」—— 不补的话，拆家前勾了 Qoder 的用户拆家后
-/// 自动签到会静默漏掉国际版账号。这里按账号迁移的同一口径补齐：勾了
-/// `qoder` 的，紧跟其后补上 `qoder-intl`（要签中国版就要签国际版，拆家只是
-/// 同一套能力的地区分身）；两者都没勾的（明确不签 Qoder）不动。
+/// 存量兼容：仅当已知清单里已存在 `qoder-intl` 且勾选了 `qoder` 但未含
+/// `qoder-intl` 时，才紧跟其后补齐，避免拆家前配置静默漏掉国际版；不会凭空注入
+/// 未安装或不在白名单里的 ID。
 pub(crate) fn normalize_providers_with(value: Option<&Value>, known: &[String]) -> Vec<String> {
     let mut picked = value
         .and_then(Value::as_array)
@@ -376,12 +221,60 @@ pub(crate) fn normalize_providers_with(value: Option<&Value>, known: &[String]) 
     if picked.is_empty() {
         picked = known.to_vec();
     }
-    if let Some(pos) = picked.iter().position(|id| id == "qoder") {
-        if !picked.contains(&"qoder-intl".to_string()) {
-            picked.insert(pos + 1, "qoder-intl".to_string());
+    if known.iter().any(|id| id == "qoder-intl") {
+        if let Some(pos) = picked.iter().position(|id| id == "qoder") {
+            if !picked.contains(&"qoder-intl".to_string()) {
+                picked.insert(pos + 1, "qoder-intl".to_string());
+            }
         }
     }
     picked
+}
+
+fn valid_plugin_provider_id(provider: &str) -> bool {
+    !provider.is_empty()
+        && provider.len() <= 128
+        && provider
+            .bytes()
+            .all(|ch| ch.is_ascii_alphanumeric() || b"-_.".contains(&ch))
+        && !provider.starts_with(crate::server::core::custom_providers::ID_PREFIX)
+        && !crate::server::core::providers::availability::is_suspended(provider)
+}
+
+/// 插件未加载时仍需在读写/保存中保留的目标：
+/// 合法的插件提供商 ID（排除 `custom-*`、停用身份与内置纯订阅）在插件暂未上线时
+/// 一律保留，避免热更新或未加载期间丢失用户的定时计划配置。
+pub(crate) fn is_preserved_unloaded_target(target_id: &str) -> bool {
+    let (_kind, provider) = checkin_schedules::target::parse(target_id);
+    valid_plugin_provider_id(provider)
+        && !crate::server::core::plugin_host::serves_provider(provider)
+        && !crate::server::core::providers::subscriptions::contains(provider)
+}
+
+/// 合并在线白名单与「暂未加载但仍应保留」的目标（来自旧条目或本次提交列表）。
+pub(crate) fn known_schedule_targets_with_preserved(
+    existing: Option<&[String]>,
+    submitted: Option<&[Value]>,
+) -> Vec<String> {
+    let mut known = known_schedule_targets();
+    let mut push_preserved = |candidate: &str| {
+        if !known.iter().any(|existing_id| existing_id == candidate)
+            && is_preserved_unloaded_target(candidate)
+        {
+            known.push(candidate.to_string());
+        }
+    };
+    if let Some(items) = existing {
+        for item in items {
+            push_preserved(item);
+        }
+    }
+    if let Some(items) = submitted {
+        for item in items.iter().filter_map(Value::as_str) {
+            push_preserved(item);
+        }
+    }
+    known
 }
 
 pub(crate) fn normalize_schedule_targets_with(
@@ -398,14 +291,8 @@ pub(crate) fn normalize_schedule_targets_with(
                 .cloned()
                 .collect();
             for item in list.iter().filter_map(Value::as_str) {
-                if !checkin_schedules::target::is_campaign(item)
-                    || result.iter().any(|existing| existing == item)
-                {
-                    continue;
-                }
-                let provider = checkin_schedules::target::provider_id(item);
-                if !provider.is_empty()
-                    && !crate::server::core::plugin_host::serves_provider(provider)
+                if !result.iter().any(|existing| existing == item)
+                    && is_preserved_unloaded_target(item)
                 {
                     result.push(item.to_string());
                 }
@@ -416,9 +303,11 @@ pub(crate) fn normalize_schedule_targets_with(
     if picked.is_empty() {
         picked = default_daily.to_vec();
     }
-    if let Some(pos) = picked.iter().position(|id| id == "qoder") {
-        if !picked.contains(&"qoder-intl".to_string()) {
-            picked.insert(pos + 1, "qoder-intl".to_string());
+    if known.iter().any(|id| id == "qoder-intl") {
+        if let Some(pos) = picked.iter().position(|id| id == "qoder") {
+            if !picked.contains(&"qoder-intl".to_string()) {
+                picked.insert(pos + 1, "qoder-intl".to_string());
+            }
         }
     }
     picked
@@ -453,6 +342,9 @@ pub struct AutoCheckinConfigError {
 
 /// run 路由「正在执行中」的状态码：与 Node 的 AutoCheckinConfigError 一致为 400
 pub const CHECKIN_BUSY_STATUS: i32 = 400;
+
+/// 「正在执行中」的文案：`/api/auto-checkin/run`、条目的「立即执行」与手动批量签到三处同一句
+pub const CHECKIN_BUSY_MESSAGE: &str = "签到正在执行中，请稍候";
 
 impl AutoCheckinConfigError {
     fn new(message: impl Into<String>) -> Self {
@@ -616,6 +508,10 @@ struct Inner {
     task: Option<tokio::task::JoinHandle<()>>,
     /// 停机标志：stop() 置位后循环退出（幂等；再次 start 会重置）
     stopped: Arc<AtomicBool>,
+    /// 正在跑的手动批量那一轮的叫停标志；没有手动批量在跑时是 `None`
+    manual_cancel: Option<checkin::CancelFlag>,
+    /// 最近一轮后台手动批量的状态（跑完后留着汇总，直到下一轮开始）
+    manual_job: Option<Arc<ManualJobState>>,
 }
 
 /// 定时签到服务句柄：内部一把锁 + Clone，与 update / models 同构。
@@ -630,10 +526,10 @@ pub struct AutoCheckin {
     inner: Arc<Mutex<Inner>>,
 }
 
-/// 抢到「执行中」标记的守卫：无论正常返回还是中途被取消（任务 abort），
-/// Drop 时都会把 running 复位 —— 对应 Node 的 `finally { running = false }`，
-/// 同时避免 abort 把 running 永久卡在 true。
-struct RunningGuard {
+/// 抢到「执行中」标记的守卫：无论正常返回还是中途被取消（任务 abort、
+/// 请求被断开），Drop 时都会把 running 复位 —— 对应 Node 的
+/// `finally { running = false }`，同时避免 abort 把 running 永久卡在 true。
+pub(crate) struct RunningGuard {
     inner: Arc<Mutex<Inner>>,
 }
 
@@ -642,6 +538,84 @@ impl Drop for RunningGuard {
         match self.inner.lock() {
             Ok(mut guard) => guard.running = false,
             Err(poisoned) => poisoned.into_inner().running = false,
+        }
+    }
+}
+
+/// 手动批量那一轮的凭据：占着「执行中」标记，并带着这一轮的叫停标志。
+///
+/// 活到执行体结束为止 —— 跑完、出错、或者请求被取消执行体半路被丢，都算。
+pub(crate) struct ManualBatch {
+    claim: RunningGuard,
+    cancel: checkin::CancelFlag,
+}
+
+impl ManualBatch {
+    /// 交给执行体的控制项：带时间预算，可被叫停。
+    pub(crate) fn control(&self) -> checkin::BatchControl {
+        checkin::BatchControl::within(checkin::MANUAL_BATCH_BUDGET).cancellable(self.cancel.clone())
+    }
+
+    /// 这一轮的叫停标志：自己拼控制项的调用方用（后台一轮不设 45 秒预算，另报进度）。
+    pub(crate) fn cancel_flag(&self) -> checkin::CancelFlag {
+        self.cancel.clone()
+    }
+}
+
+/// 后台一轮的总时长上限：后台任务不受管理请求超时约束，但也不能让一轮卡死的签到
+/// 永远占着「执行中」标记。
+const MANUAL_JOB_TIME_CAP: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// 后台一轮的状态：进度与跑完后的汇总。留在句柄上直到下一轮开始 —— 界面晚一步来取也取得到。
+pub(crate) struct ManualJobState {
+    progress: Arc<checkin::Progress>,
+    started_at: i64,
+    /// 跑完后的汇总（与同步接口的应答同形）；还在跑时是 `None`
+    result: Mutex<Option<Value>>,
+}
+
+impl ManualJobState {
+    fn status(&self) -> Value {
+        let result = self.result.lock().unwrap_or_else(|error| error.into_inner()).clone();
+        let (total, done, failed) = self.progress.snapshot();
+        json!({
+            "running": result.is_none(),
+            "startedAt": self.started_at,
+            "done": done,
+            "total": total,
+            "failed": failed,
+            "result": result,
+        })
+    }
+}
+
+impl Drop for ManualBatch {
+    /// 先注销叫停标志，再放开「执行中」标记（字段在 Drop 之后按声明顺序释放）——
+    /// 注销之后叫停接口如实回「没有可叫停的」。
+    fn drop(&mut self) {
+        let mut inner = match self.claim.inner.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if inner
+            .manual_cancel
+            .as_ref()
+            .is_some_and(|flag| flag.is_same(&self.cancel))
+        {
+            inner.manual_cancel = None;
+        }
+    }
+}
+
+/// 后台任务的收尾保险：执行体万一 panic，也留下一句「异常结束」，
+/// 免得界面对着一个永远「在跑」的状态轮询。
+struct FinishJob(Arc<ManualJobState>);
+
+impl Drop for FinishJob {
+    fn drop(&mut self) {
+        let mut result = self.0.result.lock().unwrap_or_else(|error| error.into_inner());
+        if result.is_none() {
+            *result = Some(json!({ "error": "签到任务异常结束" }));
         }
     }
 }
@@ -655,8 +629,66 @@ impl AutoCheckin {
                 running: false,
                 task: None,
                 stopped: Arc::new(AtomicBool::new(false)),
+                manual_cancel: None,
+                manual_job: None,
             })),
         }
+    }
+
+    /// 起一轮后台手动批量：立刻返回这一轮的状态，执行体在后台任务里跑。
+    ///
+    /// `run` 收到这一轮的控制项（可叫停、报进度、不设 45 秒预算）、交出执行体；
+    /// 放进箱子是因为它要进后台任务。已经有一轮在跑回 `Err`。
+    pub(crate) fn start_manual_job<F>(&self, run: F) -> Result<Value, &'static str>
+    where
+        F: FnOnce(
+                checkin::BatchControl,
+            ) -> Pin<Box<dyn Future<Output = Result<Value, checkin::CheckinError>> + Send>>
+            + Send
+            + 'static,
+    {
+        let Some(batch) = self.try_start_manual_batch() else {
+            return Err(CHECKIN_BUSY_MESSAGE);
+        };
+        let progress = Arc::new(checkin::Progress::default());
+        let control = checkin::BatchControl::within(MANUAL_JOB_TIME_CAP)
+            .cancellable(batch.cancel_flag())
+            .reporting(progress.clone());
+        let state = Arc::new(ManualJobState {
+            progress,
+            started_at: logging::now_ms(),
+            result: Mutex::new(None),
+        });
+        self.lock().manual_job = Some(state.clone());
+        let status = state.status();
+        let task = run(control);
+        crate::spawn_task(async move {
+            let finish = FinishJob(state.clone());
+            let summary = match task.await {
+                Ok(summary) => summary,
+                Err(error) => json!({ "error": error.message, "status": error.status_code }),
+            };
+            // 先放开「执行中」标记、注销叫停标志，再落结果：状态说「没在跑」的时候，
+            // 下一轮一定起得来
+            drop(batch);
+            *state.result.lock().unwrap_or_else(|error| error.into_inner()) = Some(summary);
+            drop(finish);
+        });
+        Ok(status)
+    }
+
+    /// 后台一轮的状态；没起过时是「没在跑、也没有结果」。
+    pub fn manual_job_status(&self) -> Value {
+        self.lock()
+            .manual_job
+            .as_deref()
+            .map(ManualJobState::status)
+            .unwrap_or_else(|| {
+                json!({
+                    "running": false, "startedAt": 0, "done": 0, "total": 0, "failed": 0,
+                    "result": Value::Null,
+                })
+            })
     }
 
     /// 取锁；锁中毒（持锁 panic）不致命，接管内部数据继续用
@@ -671,6 +703,43 @@ impl AutoCheckin {
     /// 是否正在执行签到（getState().running）
     fn is_running(&self) -> bool {
         self.lock().running
+    }
+
+    /// 抢「执行中」标记：抢到返回守卫（Drop 时复位），已经有签到在跑返回 `None`。
+    ///
+    /// 定时那一侧（`fire_scoped` / `fire_planned`）与面板上的手动批量签到
+    /// （`api::accounts`）共用这一把：谁先抢到谁跑，另一边按「上一次仍在执行」
+    /// 跳过本轮。
+    pub(crate) fn try_claim(&self) -> Option<RunningGuard> {
+        let mut inner = self.lock();
+        if inner.running {
+            return None;
+        }
+        inner.running = true;
+        Some(RunningGuard {
+            inner: self.inner.clone(),
+        })
+    }
+
+    /// 开一轮手动批量：抢「执行中」标记，并把这一轮的叫停标志登记到句柄上
+    /// （`cancel_manual_batch` 找得到它）。已经有一轮在跑返回 `None`。
+    pub(crate) fn try_start_manual_batch(&self) -> Option<ManualBatch> {
+        let claim = self.try_claim()?;
+        let cancel = checkin::CancelFlag::new();
+        self.lock().manual_cancel = Some(cancel.clone());
+        Some(ManualBatch { claim, cancel })
+    }
+
+    /// 叫停正在跑的手动批量。没有手动批量在跑时什么都不做，返回 `false` ——
+    /// 定时签到那一轮不归这里管（它跑到自己的计划为止）。
+    pub fn cancel_manual_batch(&self) -> bool {
+        match self.lock().manual_cancel.clone() {
+            Some(cancel) => {
+                cancel.cancel();
+                true
+            }
+            None => false,
+        }
     }
 
     // ─── 设置 ───────────────────────────────────────────────
@@ -726,7 +795,7 @@ impl AutoCheckin {
                 let Some(list) = value.as_array() else {
                     return Err(AutoCheckinConfigError::new("providers 必须是字符串数组"));
                 };
-                let known = known_schedule_targets();
+                let known = known_schedule_targets_with_preserved(None, Some(list));
                 let picked: Vec<Value> = known
                     .iter()
                     .filter(|id| list.iter().any(|item| item.as_str() == Some(id.as_str())))

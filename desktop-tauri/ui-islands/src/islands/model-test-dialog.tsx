@@ -1,220 +1,94 @@
 /**
- * Agent2API · 「测试模型」两层弹窗 —— React 岛（支持「连通性测试」与「指纹检测」双模式）。
+ * Agent2API · 「测试模型」参数配置弹窗 —— React 岛（支持「连通性测试」与「指纹检测」双模式）。
  *
- * 入口在**模型管理页操作列**那颗「测试」（models-cells.tsx 的 `case 'act'`），以及本次会话
- * 指纹检测完成后模型名旁挂出的轻量状态徽章（点开直接切到「指纹检测」模式）。
- *
- * ── 两层：参数在下、结果在上 ──────────────────────────────────
- *   1. **参数层**（外层 Dialog）：模式切换（非对话模型隐藏）+ 目标行 + API Key + 模式专属参数
- *      （连通性：系统/用户提示词；指纹检测：对照模型[默认不指定]/探测轮数/本地指纹库状态）+
- *      共用转发参数（对话协议 / 测试节点 / 思考等级 / 流式 / 测试账号）；
- *   2. **结果层**（内层 Dialog，按账号分块）：测试中 / 一成一败 / 全部失败 / 指纹多账号混流与
- *      单账号原地「补测 1 轮」都住在这一层。
- *
- * ── 口径：走真实转发链路，按账号钉住 ──────────────────────────
- * 两种模式共用同一套 `POST /api/models/test` 真实转发链路：
- *   · 连通性测试：每勾一个账号并发发 1 条最小请求；
- *   · 指纹检测：每勾一个账号并发启动 1 条探针循环，串行发 N（1..=3）轮跨语言随机整数探针，
- *     全部回包后交本机 `POST /api/models/fingerprint/analyze` 在本地比对参考指纹库（lmfpd）。
- * 均带「测试」来源标记记入请求日志、排除出报表统计，并通过前端生成的 `test_id` 对接
- * `terminateStatsRequest` 实现在途中止。
+ * 点击「开始测试 / 开始指纹检测」后，测试任务交由 `model-test-runner.ts` 与全局任务中心
+ * `model-test-tasks-store.ts` 托管执行，参数弹窗自动关闭并无缝切入 `ModelTestResultDialog`，
+ * 支持在运行期间最小化至顶栏后台静默运行、跨页随时还原，以及多模型并行测试（同模型防重复）。
  */
 
 import * as React from 'react'
 import {
   Badge, Button, Collapsible, CollapsibleContent, CollapsibleTrigger,
+  Combobox, ComboboxContent, ComboboxEmpty, ComboboxInput, ComboboxItem, ComboboxList, ComboboxTrigger, ComboboxValue,
   Dialog, DialogBody, DialogContent, DialogFooter, DialogHeader, DialogTitle,
-  Label, MultiSelect, SegmentedControl, Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
+  Input, Label, MultiSelect, SegmentedControl, Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
   Switch, Textarea, Tooltip, TooltipContent, TooltipTrigger,
 } from '@ui'
-import {
-  DEFAULT_PROVIDER_ID, byPriorityOrder, displayNameOf, isRateLimited, positionMap, providerFeatures,
-} from './accounts-domain'
-import {
-  POOL_VALUE_PREFIX, poolItemLabel, type AccountRecord, type PoolItem,
-} from './accounts-shared'
+import { isRateLimited, positionMap } from './accounts-domain'
+import { POOL_VALUE_PREFIX, poolItemLabel, type PoolItem } from './accounts-shared'
 import * as customSource from './models-custom-source'
-import type { ManageModel } from './models-custom-source'
 import { levels as reasoningLevels } from './models-reasoning'
 import {
   bindingsOf, errorMessage, getSnapshot, levelOf, modelRowOf, providerLabelOf, toast,
 } from './models-panel-state'
 import { t } from '../i18n'
 import { ModelApiKeyField } from '../../../ui-shared/model-api-key-field'
-import { modelApiKeyAllows } from '../../../ui-shared/model-api-key'
+import { modelApiKeyAllowsTest } from '../../../ui-shared/model-api-key'
 import { useModelApiKeys } from '../../../ui-shared/use-model-api-keys'
 import { useRememberedModelApiKey } from '../../../ui-shared/model-api-key-memory'
 import { gatewayBase } from './assistant-state'
-import { ModelTestResult, modelTestOk as isOk, type ModelTestSlot as Slot, type TestModelResponse } from './model-test-result'
 import {
   DEFAULT_IMAGE_EDIT_PROMPT,
   DEFAULT_IMAGE_GENERATE_PROMPT,
   ModelTestImageControls,
 } from './model-test-image-controls'
 import {
-  ModelFingerprintResult,
-  type FingerprintRoundRecord,
-  type ModelFingerprintSlot,
-} from './model-fingerprint-result'
-import {
-  setLastFingerprint,
-  type FingerprintAnalysis,
+  clearLastFingerprint,
+  fingerprintVerdictMeta,
+  isFingerprintStale,
+  setFingerprintBankBuiltAt,
+  useLastFingerprint,
   type FingerprintBankStatus,
-  type FingerprintChallenge,
-  type FingerprintRefreshResponse,
-  type FingerprintStatusResponse,
 } from './model-fingerprint-store'
+import {
+  DEFAULT_FINGERPRINT_PROBE_ROUNDS,
+  DEFAULT_FINGERPRINT_TIMEOUT_SECS,
+  DEFAULT_PROMPT,
+  DEFAULT_TIMEOUT_SECS,
+  DEFAULT_TTS_PROMPT,
+  FALLBACK_PROTOCOLS,
+  MAX_PROMPT_CHARS,
+  MAX_TIMEOUT_SECS,
+  MIN_TIMEOUT_SECS,
+  PROXY_DIRECT,
+  PROXY_SYSTEM,
+  REF_UNSET,
+  accountLabel,
+  allAccounts,
+  defaultTestReasoning,
+  defaultTestTimeoutSecs,
+  formatBuiltDate,
+  highestReasoningLevel,
+  imageCapabilitiesOf,
+  matchesFingerprintRefModel,
+  modelTestBridge,
+  sourceLabelOf,
+  testBlockReason,
+  usableAccounts,
+  type FingerprintRefOption,
+  type ModelTestMode,
+  type ModelTestTarget,
+} from './model-test-shared'
+import { focusModelTestTask } from './model-test-tasks-store'
+import { startSingleModelTest } from './model-test-runner'
 
-/* ─── 类型 ─────────────────────────────────── */
-
-export type ModelTestMode = 'connectivity' | 'fingerprint'
-
-/** 被测试的那一行：带 `(provider, id)` 定位键，以及可选初始模式 */
-export type ModelTestTarget = {
-  provider: string
-  id: string
-  initialMode?: ModelTestMode
+export {
+  DEFAULT_FINGERPRINT_PROBE_ROUNDS,
+  DEFAULT_FINGERPRINT_TIMEOUT_SECS,
+  DEFAULT_PROMPT,
+  DEFAULT_TIMEOUT_SECS,
+  MAX_TIMEOUT_SECS,
+  MIN_TIMEOUT_SECS,
+  defaultTestReasoning,
+  defaultTestTimeoutSecs,
+  highestReasoningLevel,
+  imageCapabilitiesOf,
+  matchesFingerprintRefModel,
+  testBlockReason,
+  type FingerprintRefOption,
+  type ModelTestMode,
+  type ModelTestTarget,
 }
-
-/** 一次测试的请求体（字段名与后端 `api::model_test` 逐字对齐，snake_case） */
-type TestModelRequest = {
-  provider: string
-  model: string
-  account_id?: string
-  prompt?: string
-  system_prompt?: string
-  reasoning?: string
-  stream?: boolean
-  protocol?: string
-  proxy?: string
-  size?: string
-  images?: string[]
-  test_id?: string
-}
-
-type WindowBridge = {
-  workbuddyDesktop?: {
-    testModel(payload: TestModelRequest, apiKey: string): Promise<TestModelResponse | null | undefined>
-    getModelApiKeys?(): Promise<unknown>
-    terminateStatsRequest?(id: string): Promise<unknown>
-    getProxyPool?(): Promise<{ items?: PoolItem[] } | null | undefined>
-    getFingerprintStatus?(): Promise<FingerprintStatusResponse | null | undefined>
-    refreshFingerprintBank?(): Promise<FingerprintRefreshResponse | null | undefined>
-    generateFingerprintChallenges?(payload: { count: number; used_lengths?: number[] }): Promise<{ challenges?: FingerprintChallenge[] } | null | undefined>
-    analyzeFingerprint?(payload: { outputs: Array<{ text: string; expected_count: number }>; reference_model?: string | null }): Promise<{ analysis?: FingerprintAnalysis; status?: FingerprintBankStatus } | null | undefined>
-  }
-  wbApp?: {
-    getState?: () => { accounts?: { accounts?: AccountRecord[] } } | null | undefined
-  }
-  wbProviders?: {
-    PROTOCOL_OPTIONS?: Array<{ value: string; label: string }>
-  }
-}
-
-function bridge(): WindowBridge {
-  return window as unknown as WindowBridge
-}
-
-/* ─── 常量 ─────────────────────────────────── */
-
-const DEFAULT_PROMPT = '你好'
-const MAX_PROMPT_CHARS = 4000
-const REF_UNSET = '__unset__'
-
-const FALLBACK_PROTOCOLS: Array<{ value: string; label: string }> = [
-  { value: 'chat_completions', label: 'OpenAI - Chat Completions' },
-  { value: 'responses', label: 'OpenAI - Responses' },
-  { value: 'anthropic', label: 'Anthropic - Messages' },
-  { value: 'gemini', label: 'Google - Gemini' },
-  { value: 'embeddings', label: 'OpenAI - Embeddings' },
-  { value: 'rerank', label: 'Rerank (/rerank)' },
-  { value: 'decisions', label: 'OpenAI - Decisions (/decisions)' },
-  { value: 'systemone', label: 'System One (/systemone)' },
-]
-
-const PROXY_DIRECT = 'direct'
-
-const SOURCE_LABEL: Record<string, string> = {
-  remote: t('远程目录'),
-  builtin: t('内置清单'),
-  manual: t('手动登记'),
-}
-
-/* ─── 纯函数工具 ─────────────────────────────── */
-
-function allAccounts(): AccountRecord[] {
-  return bridge().wbApp?.getState?.()?.accounts?.accounts || []
-}
-
-function usableAccounts(provider: string): AccountRecord[] {
-  return allAccounts()
-    .filter(account => (account.provider || DEFAULT_PROVIDER_ID) === provider
-      && account.available !== false && account.enabled !== false)
-    .sort(byPriorityOrder)
-}
-
-function accountLabel(account: AccountRecord): string {
-  const email = String(account.email || '').trim()
-  if (email && providerFeatures(account.provider).emailAsName) return email
-  return displayNameOf(account) || email || t('未命名账号')
-}
-
-function newTestId(): string {
-  const uuid = globalThis.crypto?.randomUUID?.()
-  if (uuid) return uuid
-  const hex = (count: number): string =>
-    Array.from({ length: count }, () => Math.floor(Math.random() * 16).toString(16)).join('')
-  return `${hex(8)}-${hex(4)}-4${hex(3)}-a${hex(3)}-${hex(12)}`
-}
-
-function formatBuiltDate(raw?: string | null): string {
-  const text = String(raw || '').trim()
-  if (!text) return ''
-  return text.length >= 10 ? text.slice(0, 10) : text
-}
-
-function pickSummaryForTable(slots: ModelFingerprintSlot[]): FingerprintAnalysis | null {
-  const analyses = slots
-    .map(slot => slot.analysis)
-    .filter((item): item is FingerprintAnalysis => Boolean(item && item.verdict !== 'error'))
-  if (!analyses.length) return null
-  return analyses.find(a => a.verdict === 'mismatch')
-    || analyses.find(a => a.verdict === 'drift')
-    || analyses.find(a => a.verdict === 'not_model')
-    || analyses.find(a => a.verdict === 'match')
-    || analyses.find(a => a.verdict === 'blind')
-    || analyses[0]
-}
-
-function imageCapabilitiesOf(model?: ManageModel | null): {
-  isImage: boolean
-  supportsGen: boolean
-  supportsEdit: boolean
-} {
-  if (!model) return { isImage: false, supportsGen: false, supportsEdit: false }
-  const isImage = model.kind === 'image'
-    || model.supports_image_generation === true
-    || model.supports_image_editing === true
-    || model.effectiveProtocol === 'images'
-  if (!isImage) return { isImage: false, supportsGen: false, supportsEdit: false }
-  const supportsGen = model.supports_image_generation === true
-    || (model.supports_image_generation !== false && model.supports_image_editing !== true)
-  const supportsEdit = model.supports_image_editing === true
-  return { isImage, supportsGen, supportsEdit }
-}
-
-export function testBlockReason(provider: string, model: ManageModel): string {
-  const imageCaps = imageCapabilitiesOf(model)
-  if (imageCaps.isImage && !imageCaps.supportsGen && !imageCaps.supportsEdit) {
-    return t('该提供商当前未启用图片生成或图片编辑通道，请检查并更新提供商插件')
-  }
-  if (!usableAccounts(provider).length) {
-    return t('该提供商没有可用账号（要在账号页启用一个、且凭证完整），一行都发不出去')
-  }
-  return ''
-}
-
-/* ─── 小件 ─────────────────────────────────── */
 
 function NoteBlock({ children, plain = false }: { children: React.ReactNode; plain?: boolean }) {
   return (
@@ -230,22 +104,10 @@ function NoteBlock({ children, plain = false }: { children: React.ReactNode; pla
   )
 }
 
-function useClock(active: boolean): number {
-  const [now, setNow] = React.useState(() => Date.now())
-  React.useEffect(() => {
-    if (!active) return
-    setNow(Date.now())
-    const timer = window.setInterval(() => setNow(Date.now()), 400)
-    return () => window.clearInterval(timer)
-  }, [active])
-  return now
-}
-
-/* ─── 弹窗本体 ───────────────────────────────── */
-
 export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; onClose: () => void }) {
   const provider = target.provider
   const model = modelRowOf(provider, target.id)
+  const savedFingerprint = useLastFingerprint(provider, target.id)
   const imageCaps = imageCapabilitiesOf(model)
   const isImage = imageCaps.isImage
   const isEmbedding = Boolean(model && (
@@ -264,7 +126,16 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
     || model.effectiveProtocol === 'decisions'
     || model.effectiveProtocol === 'systemone'
   ))
-  const isNonChat = isImage || isEmbedding || isRerank || isDecision
+  const isTts = Boolean(model && (
+    model.kind === 'speech'
+    || model.effectiveProtocol === 'tts'
+    || model.effectiveProtocol === 'gemini_tts'
+  ))
+  const isTranscription = Boolean(model && (
+    model.kind === 'transcription'
+    || model.effectiveProtocol === 'transcription'
+  ))
+  const isNonChat = isImage || isEmbedding || isRerank || isDecision || isTts || isTranscription
   const defaultProtocol = isImage
     ? (imageCaps.supportsGen ? 'images_generations' : 'images_edits')
     : isEmbedding
@@ -273,13 +144,21 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
         ? 'rerank'
         : isDecision
           ? (model?.effectiveProtocol === 'systemone' ? 'systemone' : 'decisions')
-          : 'chat_completions'
+          : isTts
+            ? 'tts'
+            : isTranscription
+              ? 'transcription'
+              : 'chat_completions'
   const defaultPromptFor = (proto: string): string => (
     proto === 'images_generations'
       ? DEFAULT_IMAGE_GENERATE_PROMPT
       : proto === 'images_edits'
         ? DEFAULT_IMAGE_EDIT_PROMPT
-        : DEFAULT_PROMPT
+        : proto === 'tts'
+          ? DEFAULT_TTS_PROMPT
+          : proto === 'transcription'
+            ? ''
+            : DEFAULT_PROMPT
   )
 
   const usable = usableAccounts(provider)
@@ -295,22 +174,67 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
   const [refImages, setRefImages] = React.useState<string[]>([])
   const isImageEdit = isImage && protocol === 'images_edits'
 
-  // 指纹检测参数（对照模型默认不指定）
+  const levelOptions = model && !isNonChat
+    ? reasoningLevels(getSnapshot().data, model)
+        .filter(level => !['off', 'none'].includes(level.toLowerCase()))
+    : []
+  const defaultClosed = Boolean(model && bindingsOf(model).find(binding => binding.isDefault)?.enabled === false)
+  const boundLevel = model ? levelOf(model.id, model.id, provider) : ''
+  const hasActiveBoundLevel = !defaultClosed && Boolean(boundLevel)
+  const defaultReasoningFor = (nextMode: ModelTestMode): string => defaultTestReasoning({
+    mode: nextMode,
+    isNonChat,
+    model,
+    hasActiveBoundLevel,
+  })
+  const initialReasoning = defaultReasoningFor(mode)
+
   const [refModel, setRefModel] = React.useState<string>(REF_UNSET)
-  const [probeRoundsKey, setProbeRoundsKey] = React.useState<string>('2')
+  const [refModelSearch, setRefModelSearch] = React.useState('')
+  const [probeRoundsKey, setProbeRoundsKey] = React.useState<string>(DEFAULT_FINGERPRINT_PROBE_ROUNDS)
   const [bankStatus, setBankStatus] = React.useState<FingerprintBankStatus | null>(null)
   const [sampleProbe, setSampleProbe] = React.useState<string>('')
   const [probePreviewOpen, setProbePreviewOpen] = React.useState(false)
   const [bankBusy, setBankBusy] = React.useState(false)
   const bankAutoFetchedRef = React.useRef(false)
 
+  const [proxy, setProxy] = React.useState('')
+  const [pool, setPool] = React.useState<PoolItem[] | null>(null)
+  const [poolError, setPoolError] = React.useState('')
+  const [reasoning, setReasoning] = React.useState(() => initialReasoning)
+  const reasoningTouchedRef = React.useRef(false)
+  const defaultReasoningForRef = React.useRef(defaultReasoningFor)
+  defaultReasoningForRef.current = defaultReasoningFor
+  const [timeoutInput, setTimeoutInput] = React.useState(() => String(defaultTestTimeoutSecs(mode)))
+  const timeoutTouchedRef = React.useRef(false)
+
   React.useEffect(() => {
+    const nextMode: ModelTestMode = !isNonChat && target.initialMode === 'fingerprint' ? 'fingerprint' : 'connectivity'
+    setMode(nextMode)
     setProtocol(defaultProtocol)
     setPrompt(defaultPromptFor(defaultProtocol))
     setImageSize('')
     setRefImages([])
-    if (isNonChat) setMode('connectivity')
-  }, [target.provider, target.id, defaultProtocol, isNonChat])
+    reasoningTouchedRef.current = false
+    setReasoning(defaultReasoningForRef.current(nextMode))
+    timeoutTouchedRef.current = false
+    setTimeoutInput(String(defaultTestTimeoutSecs(nextMode)))
+  }, [target.provider, target.id, target.initialMode, defaultProtocol, isNonChat])
+
+  React.useEffect(() => {
+    setRefModel(REF_UNSET)
+    setRefModelSearch('')
+  }, [target.provider, target.id])
+
+  function handleModeChange(next: ModelTestMode): void {
+    setMode(next)
+    if (!reasoningTouchedRef.current) {
+      setReasoning(defaultReasoningFor(next))
+    }
+    if (!timeoutTouchedRef.current) {
+      setTimeoutInput(String(defaultTestTimeoutSecs(next)))
+    }
+  }
 
   function handleProtocolChange(next: string): void {
     const prevDefault = defaultPromptFor(protocol)
@@ -320,49 +244,26 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
     }
   }
 
-  const [proxy, setProxy] = React.useState('')
-  const [pool, setPool] = React.useState<PoolItem[] | null>(null)
-  const [poolError, setPoolError] = React.useState('')
-  const [reasoning, setReasoning] = React.useState('')
   const [stream, setStream] = React.useState(true)
   const keyState = useModelApiKeys(async () => {
-    const load = bridge().workbuddyDesktop?.getModelApiKeys
+    const load = modelTestBridge().workbuddyDesktop?.getModelApiKeys
     if (!load) throw new Error(t('当前环境不支持读取 API Key'))
     return load()
   })
   const { value: apiKeyId, ready: keySelectionReady, select: setApiKeyId } = useRememberedModelApiKey('model-test', gatewayBase)
   const selectedKey = keyState.keys.find(key => key.id === apiKeyId)
-  const keyAllowed = Boolean(selectedKey && modelApiKeyAllows(selectedKey, target.id, provider))
-  const selectedKeyRef = React.useRef(selectedKey)
-  selectedKeyRef.current = selectedKey
+  const keyAllowed = Boolean(selectedKey && modelApiKeyAllowsTest(selectedKey, target.id, provider))
 
   const [picked, setPicked] = React.useState<string[]>(() => {
     const first = usable.find(account => !isRateLimited(account, target.id)) || usable[0]
     return first ? [first.id] : []
   })
-  const [slots, setSlots] = React.useState<Slot[]>([])
-  const [fpSlots, setFpSlots] = React.useState<ModelFingerprintSlot[]>([])
-  const [resultMode, setResultMode] = React.useState<ModelTestMode>('connectivity')
-  const [folds, setFolds] = React.useState<ReadonlySet<string>>(() => new Set())
 
-  const seq = React.useRef(0)
-  const slotsRef = React.useRef<Slot[]>([])
-  slotsRef.current = slots
-  const fpSlotsRef = React.useRef<ModelFingerprintSlot[]>([])
-  fpSlotsRef.current = fpSlots
-
-  const hasResults = resultMode === 'connectivity' ? slots.length > 0 : fpSlots.length > 0
-  const running = resultMode === 'connectivity'
-    ? slots.some(slot => slot.state === 'running')
-    : fpSlots.some(slot => slot.state === 'running' || Boolean(slot.supplementing))
-  const now = useClock(running)
-
-  /** 打开弹窗时读取一次代理池列表 */
   React.useEffect(() => {
     let alive = true
     void (async () => {
       try {
-        const getPool = bridge().workbuddyDesktop?.getProxyPool
+        const getPool = modelTestBridge().workbuddyDesktop?.getProxyPool
         if (typeof getPool !== 'function') throw new Error(t('当前环境不支持代理池'))
         const data = await getPool()
         if (!alive) return
@@ -380,17 +281,19 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
     return () => { alive = false }
   }, [])
 
-  /** 切到「指纹检测」时加载本地指纹库状态；若尚未下载，首次自动拉取一次以便对照列表就绪 */
   React.useEffect(() => {
     if (mode !== 'fingerprint' || isNonChat) return
     let alive = true
     void (async () => {
-      const api = bridge().workbuddyDesktop
+      const api = modelTestBridge().workbuddyDesktop
       if (!api?.getFingerprintStatus) return
       try {
         const res = await api.getFingerprintStatus()
         if (!alive || !res) return
-        if (res.status) setBankStatus(res.status)
+        if (res.status) {
+          setBankStatus(res.status)
+          setFingerprintBankBuiltAt(res.status.built_at)
+        }
         if (res.sample_probe) setSampleProbe(res.sample_probe)
         if (res.status && !res.status.ready && !bankAutoFetchedRef.current && api.refreshFingerprintBank) {
           bankAutoFetchedRef.current = true
@@ -398,7 +301,10 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
           try {
             const refreshed = await api.refreshFingerprintBank()
             if (!alive || !refreshed) return
-            if (refreshed.status) setBankStatus(refreshed.status)
+            if (refreshed.status) {
+              setBankStatus(refreshed.status)
+              setFingerprintBankBuiltAt(refreshed.status.built_at)
+            }
             if (refreshed.sample_probe) setSampleProbe(refreshed.sample_probe)
           } finally {
             if (alive) setBankBusy(false)
@@ -412,12 +318,15 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
   }, [mode, isNonChat])
 
   const handleRefreshBank = React.useCallback(async () => {
-    const api = bridge().workbuddyDesktop
+    const api = modelTestBridge().workbuddyDesktop
     if (!api?.refreshFingerprintBank || bankBusy) return
     setBankBusy(true)
     try {
       const res = await api.refreshFingerprintBank()
-      if (res?.status) setBankStatus(res.status)
+      if (res?.status) {
+        setBankStatus(res.status)
+        setFingerprintBankBuiltAt(res.status.built_at)
+      }
       if (res?.sample_probe) setSampleProbe(res.sample_probe)
       if (res?.status?.ready) {
         toast(res.message || t('本地指纹库已就绪'))
@@ -431,336 +340,16 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
     }
   }, [bankBusy])
 
-  /** 中止在途请求：seq 自增 + 逐个置位取消令牌 */
-  const abort = React.useCallback((quiet = false) => {
-    const inflightConn = slotsRef.current.filter(slot => slot.state === 'running')
-    const inflightFp = fpSlotsRef.current.filter(slot => slot.state === 'running' || slot.supplementing)
-    seq.current += 1
-    for (const slot of inflightConn) {
-      void bridge().workbuddyDesktop?.terminateStatsRequest?.(slot.testId)?.catch(() => {})
+  function parseTimeoutSecs(): number | null {
+    const trimmed = timeoutInput.trim()
+    if (!trimmed) return defaultTestTimeoutSecs(mode)
+    const value = Number(trimmed)
+    if (!Number.isInteger(value) || value < MIN_TIMEOUT_SECS || value > MAX_TIMEOUT_SECS) {
+      return null
     }
-    for (const slot of inflightFp) {
-      if (slot.activeTestId) {
-        void bridge().workbuddyDesktop?.terminateStatsRequest?.(slot.activeTestId)?.catch(() => {})
-      }
-    }
-    setSlots([])
-    setFpSlots([])
-    const total = inflightConn.length + inflightFp.length
-    if (total && !quiet) toast(t('已中止在途测试（{n} 个账号）', { n: total }))
-  }, [])
-
-  React.useEffect(() => () => { abort(true) }, [abort])
-
-  /** 连通性测试：单账号发送 */
-  async function sendConnectivity(slot: Slot, runId: number): Promise<void> {
-    const effectiveProtocol = isImage
-      ? (protocol === 'images_edits' && imageCaps.supportsEdit ? 'images_edits' : (imageCaps.supportsGen ? 'images_generations' : 'images_edits'))
-      : isEmbedding
-        ? 'embeddings'
-        : isRerank
-          ? 'rerank'
-          : isDecision
-            ? (protocol === 'systemone' ? 'systemone' : 'decisions')
-            : protocol
-    const body: TestModelRequest = {
-      provider,
-      model: target.id,
-      account_id: slot.accountId,
-      prompt: prompt.trim(),
-      system_prompt: isNonChat ? '' : systemPrompt.trim(),
-      reasoning: isNonChat ? '' : reasoning,
-      stream: isNonChat ? false : stream,
-      protocol: effectiveProtocol,
-      ...(isImage && imageSize ? { size: imageSize } : {}),
-      ...(effectiveProtocol === 'images_edits' ? { images: refImages } : {}),
-      ...(proxy ? { proxy } : {}),
-      test_id: slot.testId,
-    }
-    const settle = (patch: Partial<Slot>): void => {
-      if (seq.current !== runId) return
-      setSlots(previous => previous.map(item => (item.testId === slot.testId ? { ...item, ...patch } : item)))
-    }
-    try {
-      const key = selectedKeyRef.current
-      if (!key) throw new Error(t('请先选择一把 API Key'))
-      const result = await bridge().workbuddyDesktop?.testModel(body, key.key)
-      if (!result) {
-        settle({ state: 'done', transport: t('桥接调用返回空（本机网关没有响应这次测试）') })
-        return
-      }
-      settle({ state: 'done', result })
-    } catch (error) {
-      settle({ state: 'done', transport: errorMessage(error) })
-    }
+    return value
   }
 
-  /** 执行单条指纹探针请求（复用 POST /api/models/test） */
-  async function runSingleProbe(
-    accountId: string,
-    round: number,
-    challenge: FingerprintChallenge,
-    testId: string,
-    apiKey: string,
-  ): Promise<{ ok: boolean; record: FingerprintRoundRecord; status?: number; error?: string }> {
-    const started = Date.now()
-    const body: TestModelRequest = {
-      provider,
-      model: target.id,
-      account_id: accountId,
-      prompt: challenge.prompt,
-      system_prompt: '',
-      reasoning,
-      stream,
-      protocol,
-      ...(proxy ? { proxy } : {}),
-      test_id: testId,
-    }
-    try {
-      const result = await bridge().workbuddyDesktop?.testModel(body, apiKey)
-      if (!result) {
-        return {
-          ok: false,
-          error: t('桥接调用返回空（本机网关没有响应这次测试）'),
-          record: {
-            round,
-            challenge,
-            text: '',
-            durationMs: Date.now() - started,
-            tokens: 0,
-            error: t('本机网关无响应'),
-          },
-        }
-      }
-      const status = Number(result.status) || 0
-      const ok = !result.error && status >= 200 && status < 300
-      const tokens = Number(result.total_tokens)
-        || (Number(result.prompt_tokens) || 0) + (Number(result.completion_tokens) || 0)
-      return {
-        ok,
-        status,
-        error: ok ? undefined : (result.error || t('上游返回 HTTP {status}', { status })),
-        record: {
-          round,
-          challenge,
-          text: String(result.reply ?? ''),
-          durationMs: Number(result.duration_ms) || (Date.now() - started),
-          ttfbMs: result.ttfb_ms ?? null,
-          tokens,
-          status,
-          error: ok ? undefined : (result.error || `HTTP ${status}`),
-        },
-      }
-    } catch (error) {
-      const msg = errorMessage(error)
-      return {
-        ok: false,
-        error: msg,
-        record: {
-          round,
-          challenge,
-          text: '',
-          durationMs: Date.now() - started,
-          tokens: 0,
-          error: msg,
-        },
-      }
-    }
-  }
-
-  /** 指纹检测：单账号跑完 N 轮探针并本地比对 */
-  async function sendFingerprintAccount(
-    slot: ModelFingerprintSlot,
-    totalRounds: number,
-    referenceModel: string | null,
-    runId: number,
-  ): Promise<void> {
-    const api = bridge().workbuddyDesktop
-    const updateSlot = (patch: Partial<ModelFingerprintSlot>) => {
-      if (seq.current !== runId) return
-      setFpSlots(prev => prev.map(item => (item.accountId === slot.accountId ? { ...item, ...patch } : item)))
-    }
-
-    try {
-      const key = selectedKeyRef.current
-      if (!key) throw new Error(t('请先选择一把 API Key'))
-      if (!api?.generateFingerprintChallenges || !api?.analyzeFingerprint) {
-        throw new Error(t('当前网关版本不支持指纹检测接口，请更新并重启软件'))
-      }
-
-      const gen = await api.generateFingerprintChallenges({ count: totalRounds })
-      if (seq.current !== runId) return
-      const challenges = gen?.challenges || []
-      if (!challenges.length) throw new Error(t('未能生成指纹探针'))
-
-      const records: FingerprintRoundRecord[] = []
-      let firstErr: string | undefined
-      let firstErrStatus: number | undefined
-
-      for (let i = 0; i < challenges.length; i += 1) {
-        if (seq.current !== runId) return
-        const challenge = challenges[i]
-        const testId = newTestId()
-        updateSlot({
-          activeTestId: testId,
-          phaseText: t('正在发送探针 {cur}/{total}（{lang} · {n} 整数）…', {
-            cur: i + 1,
-            total: challenges.length,
-            lang: challenge.lang,
-            n: challenge.expected_count,
-          }),
-        })
-        const res = await runSingleProbe(slot.accountId, i + 1, challenge, testId, key.key)
-        if (seq.current !== runId) return
-        records.push(res.record)
-        if (!res.ok && !firstErr) {
-          firstErr = res.error
-          firstErrStatus = res.status
-        }
-        updateSlot({
-          completedRounds: i + 1,
-          rounds: [...records],
-          activeTestId: '',
-        })
-        // 首轮即因 429 / 401 / 403 / 404 失败时不再继续消耗剩余探针额度
-        if (!res.ok && i === 0 && (res.status === 429 || res.status === 401 || res.status === 403 || res.status === 404)) {
-          updateSlot({
-            state: 'done',
-            error: res.error,
-            errorStatus: res.status,
-            rounds: [...records],
-          })
-          return
-        }
-      }
-
-      const succeeded = records.filter(r => !r.error && r.text.trim().length > 0)
-      if (!succeeded.length) {
-        updateSlot({
-          state: 'done',
-          error: firstErr || t('所有探针轮次均未返回有效正文'),
-          errorStatus: firstErrStatus,
-          rounds: [...records],
-        })
-        return
-      }
-
-      updateSlot({
-        phaseText: t('探针全部返回，正在本地比对指纹库…'),
-        activeTestId: '',
-      })
-
-      const analyzed = await api.analyzeFingerprint({
-        outputs: records.map(r => ({ text: r.text, expected_count: r.challenge.expected_count })),
-        reference_model: referenceModel,
-      })
-      if (seq.current !== runId) return
-      if (analyzed?.status) setBankStatus(analyzed.status)
-      if (!analyzed?.analysis) throw new Error(t('指纹评分返回为空'))
-
-      setFpSlots(prev => {
-        const next = prev.map(item =>
-          item.accountId === slot.accountId
-            ? { ...item, state: 'done' as const, activeTestId: '', rounds: [...records], analysis: analyzed.analysis }
-            : item,
-        )
-        const summary = pickSummaryForTable(next)
-        if (summary && next.every(s => s.state === 'done')) {
-          setLastFingerprint(provider, target.id, {
-            verdict: summary.verdict,
-            topModel: summary.prediction_name || summary.prediction,
-            probability: summary.probability,
-            summary: summary.summary,
-          })
-        }
-        return next
-      })
-    } catch (error) {
-      updateSlot({
-        state: 'done',
-        activeTestId: '',
-        error: errorMessage(error),
-      })
-    }
-  }
-
-  /** 单账号原地补测 1 轮（补齐至 3 轮后解锁闭集校准置信度） */
-  async function supplementAccount(accountId: string): Promise<void> {
-    const targetSlot = fpSlotsRef.current.find(s => s.accountId === accountId)
-    if (!targetSlot || targetSlot.rounds.length >= 3 || targetSlot.supplementing) return
-    const key = selectedKeyRef.current
-    const api = bridge().workbuddyDesktop
-    if (!key || !api?.generateFingerprintChallenges || !api?.analyzeFingerprint) {
-      toast(t('请先选择一把有效的 API Key'), 'err')
-      return
-    }
-    const runId = seq.current
-    const testId = newTestId()
-    setFpSlots(prev =>
-      prev.map(item =>
-        item.accountId === accountId ? { ...item, supplementing: true, activeTestId: testId } : item,
-      ),
-    )
-
-    try {
-      const usedLengths = targetSlot.rounds.map(r => r.challenge.expected_count)
-      const gen = await api.generateFingerprintChallenges({ count: 1, used_lengths: usedLengths })
-      if (seq.current !== runId) return
-      const challenge = gen?.challenges?.[0]
-      if (!challenge) throw new Error(t('未能生成补充探针'))
-
-      const nextRoundNo = targetSlot.rounds.length + 1
-      const probeRes = await runSingleProbe(accountId, nextRoundNo, challenge, testId, key.key)
-      if (seq.current !== runId) return
-
-      const mergedRounds = [...targetSlot.rounds, probeRes.record]
-      const referenceModel = refModel === REF_UNSET ? null : refModel
-      const analyzed = await api.analyzeFingerprint({
-        outputs: mergedRounds.map(r => ({ text: r.text, expected_count: r.challenge.expected_count })),
-        reference_model: referenceModel,
-      })
-      if (seq.current !== runId) return
-      if (analyzed?.status) setBankStatus(analyzed.status)
-      if (!analyzed?.analysis) throw new Error(t('补测评分返回为空'))
-
-      setFpSlots(prev => {
-        const next = prev.map(item =>
-          item.accountId === accountId
-            ? {
-              ...item,
-              totalRounds: mergedRounds.length,
-              completedRounds: mergedRounds.length,
-              supplementing: false,
-              activeTestId: '',
-              rounds: mergedRounds,
-              analysis: analyzed.analysis,
-            }
-            : item,
-        )
-        const summary = pickSummaryForTable(next)
-        if (summary) {
-          setLastFingerprint(provider, target.id, {
-            verdict: summary.verdict,
-            topModel: summary.prediction_name || summary.prediction,
-            probability: summary.probability,
-            summary: summary.summary,
-          })
-        }
-        return next
-      })
-      toast(t('已完成第 {n} 轮补测，指纹结论已更新', { n: nextRoundNo }))
-    } catch (error) {
-      if (seq.current !== runId) return
-      setFpSlots(prev =>
-        prev.map(item =>
-          item.accountId === accountId ? { ...item, supplementing: false, activeTestId: '' } : item,
-        ),
-      )
-      toast(errorMessage(error), 'err')
-    }
-  }
-
-  /** 发起一轮（根据当前模式分派连通性或指纹检测） */
   function run(): void {
     if (!keySelectionReady || !keyState.ready || !selectedKey) {
       toast(t('请先选择一把 API Key'), 'err')
@@ -779,55 +368,67 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
       toast(t('至少选一个测试账号'), 'err')
       return
     }
-    const runId = seq.current + 1
-    seq.current = runId
-    const startedAt = Date.now()
-    setFolds(new Set())
-
-    if (mode === 'connectivity' || isNonChat) {
-      setResultMode('connectivity')
-      setFpSlots([])
-      const next: Slot[] = chosen.map(account => ({
-        accountId: account.id,
-        label: accountLabel(account),
-        position: positions.get(account.id)?.position || 0,
-        testId: newTestId(),
-        startedAt,
-        state: 'running',
-      }))
-      setSlots(next)
-      for (const slot of next) void sendConnectivity(slot, runId)
+    const timeoutSecs = parseTimeoutSecs()
+    if (timeoutSecs === null) {
+      toast(t('超时时间需填写 {min}～{max} 之间的整数（秒）', { min: MIN_TIMEOUT_SECS, max: MAX_TIMEOUT_SECS }), 'err')
       return
     }
 
-    const totalRounds = Math.min(3, Math.max(1, Number(probeRoundsKey) || 2))
-    const referenceModel = refModel === REF_UNSET ? null : refModel
-    setResultMode('fingerprint')
-    setSlots([])
-    const nextFp: ModelFingerprintSlot[] = chosen.map(account => ({
-      accountId: account.id,
-      label: accountLabel(account),
-      position: positions.get(account.id)?.position || 0,
-      startedAt,
-      totalRounds,
-      completedRounds: 0,
-      phaseText: t('正在准备指纹探针…'),
-      activeTestId: '',
-      state: 'running',
-      rounds: [],
-    }))
-    setFpSlots(nextFp)
-    for (const slot of nextFp) {
-      void sendFingerprintAccount(slot, totalRounds, referenceModel, runId)
-    }
-  }
+    const effectiveMode: ModelTestMode = isNonChat ? 'connectivity' : mode
+    const effectiveProtocol = isImage
+      ? (protocol === 'images_edits' && imageCaps.supportsEdit ? 'images_edits' : (imageCaps.supportsGen ? 'images_generations' : 'images_edits'))
+      : isEmbedding
+        ? 'embeddings'
+        : isRerank
+          ? 'rerank'
+          : isDecision
+            ? (protocol === 'systemone' ? 'systemone' : 'decisions')
+            : isTts
+              ? 'tts'
+              : isTranscription
+                ? 'transcription'
+                : protocol
 
-  function closeResults(): void {
-    if (running) abort()
-    else {
-      setSlots([])
-      setFpSlots([])
+    const totalRounds = Math.min(3, Math.max(1, Number(probeRoundsKey) || Number(DEFAULT_FINGERPRINT_PROBE_ROUNDS)))
+    const res = startSingleModelTest({
+      provider,
+      modelId: target.id,
+      providerLabel: providerLabelOf(provider),
+      mode: effectiveMode,
+      isImage,
+      isImageEdit,
+      isNonChat,
+      protocol: effectiveProtocol,
+      proxy,
+      prompt,
+      systemPrompt,
+      reasoning,
+      stream,
+      imageSize,
+      refImages,
+      timeoutSecs,
+      probeRounds: totalRounds,
+      referenceModel: refModel === REF_UNSET ? null : refModel,
+      apiKey: selectedKey.key,
+      accounts: chosen.map(account => ({
+        accountId: account.id,
+        label: accountLabel(account),
+        position: positions.get(account.id)?.position || 0,
+      })),
+    })
+
+    if (!res.ok) {
+      if (res.existingTaskId) {
+        focusModelTestTask(res.existingTaskId)
+        toast(res.reason)
+        onClose()
+      } else {
+        toast(res.reason, 'err')
+      }
+      return
     }
+
+    onClose()
   }
 
   const modelTag = <span className='ml-2 font-mono text-[12px] font-normal text-subtle'>{target.id}</span>
@@ -851,13 +452,9 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
     )
   }
 
-  const defaultClosed = bindingsOf(model).find(binding => binding.isDefault)?.enabled === false
-  const boundLevel = levelOf(model.id, model.id, provider)
   const aliases = bindingsOf(model)
     .filter(binding => !binding.isDefault)
     .map(binding => binding.alias)
-  const levelOptions = reasoningLevels(getSnapshot().data, model)
-    .filter(level => level !== 'off' && level !== 'none')
   const followLabel = defaultClosed
     ? t('跟随映射（该行未启用，本次不注入）')
     : boundLevel ? t('跟随映射（当前 {level}）', { level: boundLevel }) : t('跟随映射（未绑定等级）')
@@ -875,7 +472,7 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
           : t('映射上未绑定思考等级，「跟随映射」等于这次不注入'),
     ].filter(Boolean).join(t('；')) + t('。')
 
-  const baseProtocols = bridge().wbProviders?.PROTOCOL_OPTIONS || FALLBACK_PROTOCOLS
+  const baseProtocols = modelTestBridge().wbProviders?.PROTOCOL_OPTIONS || FALLBACK_PROTOCOLS
   const protocols = isImage
     ? [
       ...(imageCaps.supportsGen ? [{ value: 'images_generations', label: t('图片生成 (/images/generations)') }] : []),
@@ -890,17 +487,26 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
             { value: 'decisions', label: 'OpenAI - Decisions (/decisions)' },
             { value: 'systemone', label: 'System One (/systemone)' },
           ]
-          : baseProtocols.filter(item =>
-            item.value !== 'images'
-            && item.value !== 'embeddings'
-            && item.value !== 'rerank'
-            && item.value !== 'decisions'
-            && item.value !== 'systemone',
-          )
+          : isTts
+            ? [{ value: 'tts', label: t('语音合成 (/audio/speech)') }]
+            : isTranscription
+              ? [{ value: 'transcription', label: t('语音转写 (/audio/transcriptions)') }]
+              : baseProtocols.filter(item =>
+                item.value !== 'images'
+                && item.value !== 'images_edits'
+                && item.value !== 'embeddings'
+                && item.value !== 'rerank'
+                && item.value !== 'decisions'
+                && item.value !== 'systemone'
+                && item.value !== 'tts'
+                && item.value !== 'gemini_tts'
+                && item.value !== 'transcription',
+              )
   const protocolLabel = protocols.find(item => item.value === protocol)?.label || protocol
   const proxyItems: Array<{ value: string; label: string; disabled?: boolean }> = [
     { value: '', label: t('跟随账号配置') },
-    { value: PROXY_DIRECT, label: t('直连（不使用代理）') },
+    { value: PROXY_SYSTEM, label: t('系统代理') },
+    { value: PROXY_DIRECT, label: t('直连') },
     ...(pool ?? []).map(item => ({
       value: `${POOL_VALUE_PREFIX}${item.id}`,
       label: poolItemLabel(item),
@@ -919,8 +525,8 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
   const proxyLabel = proxyItems.find(item => item.value === proxy)?.label || t('跟随账号配置')
 
   const probeRoundOptions = [
-    { value: '2', label: t('标准（2 轮 · 推荐，约 1.8k–3k Token）') },
-    { value: '3', label: t('精准（3 轮 · 计算闭集置信度，约 3k–4.5k Token）') },
+    { value: '3', label: t('精准（3 轮 · 推荐，计算闭集置信度，约 3k–4.5k Token）') },
+    { value: '2', label: t('标准（2 轮 · 约 1.8k–3k Token）') },
     { value: '1', label: t('快速（1 轮 · 仅初筛排序，约 900 Token）') },
   ]
   const probeRoundLabel = probeRoundOptions.find(o => o.value === probeRoundsKey)?.label || probeRoundOptions[0].label
@@ -929,127 +535,21 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
   const refModelLabel = refModel === REF_UNSET
     ? t('暂不指定（盲测）')
     : (bankModels.find(m => m.id === refModel)?.display_name || refModel)
+  const refModelOptions: FingerprintRefOption[] = [
+    { value: REF_UNSET, label: t('暂不指定（盲测）'), searchText: 'blind unset none' },
+    ...bankModels.map(item => ({
+      value: item.id,
+      label: item.display_name || item.id,
+      searchText: [item.id, item.display_name, item.family, item.family_name].filter(Boolean).join(' '),
+    })),
+  ]
+  const selectedRefOption = refModelOptions.find(option => option.value === refModel) ?? null
 
   const accountOptions = usable.map(account => ({
     value: account.id,
     label: `#${positions.get(account.id)?.position || 0} ${accountLabel(account)}`
       + (isRateLimited(account, target.id) ? t(' · 限额中') : ''),
   }))
-
-  function slotBlock(slot: Slot): React.ReactNode {
-    const foldKey = `think-${slot.testId}`
-    return <ModelTestResult key={slot.testId} slot={slot} model={target.id} now={now} expanded={folds.has(foldKey)} isImage={isImage}
-      onToggle={() => setFolds(previous => {
-        const next = new Set(previous)
-        if (next.has(foldKey)) next.delete(foldKey)
-        else next.add(foldKey)
-        return next
-      })} />
-  }
-
-  function fpSlotBlock(slot: ModelFingerprintSlot): React.ReactNode {
-    const foldKey = `fp-${slot.accountId}`
-    return (
-      <ModelFingerprintResult
-        key={slot.accountId}
-        slot={slot}
-        provider={provider}
-        model={target.id}
-        protocol={protocol}
-        now={now}
-        expanded={folds.has(foldKey)}
-        onToggle={() => setFolds(previous => {
-          const next = new Set(previous)
-          if (next.has(foldKey)) next.delete(foldKey)
-          else next.add(foldKey)
-          return next
-        })}
-        onSupplement={id => { void supplementAccount(id) }}
-        onCopyJson={text => {
-          void navigator.clipboard?.writeText(text).catch(() => {})
-          toast(t('已复制指纹诊断 JSON'))
-        }}
-      />
-    )
-  }
-
-  function results(): React.ReactNode {
-    if (resultMode === 'fingerprint') {
-      const doneCount = fpSlots.filter(s => s.state === 'done').length
-      const matchCount = fpSlots.filter(s => s.analysis?.verdict === 'match').length
-      const mismatchCount = fpSlots.filter(s => s.analysis?.verdict === 'mismatch').length
-      const driftCount = fpSlots.filter(s => s.analysis?.verdict === 'drift').length
-      const blindCount = fpSlots.filter(s => s.analysis?.verdict === 'blind').length
-      const failCount = fpSlots.filter(s => Boolean(s.error) || s.analysis?.verdict === 'unscorable' || s.analysis?.verdict === 'not_model').length
-      const distinctTopModels = new Set(
-        fpSlots.map(s => s.analysis?.prediction).filter((v): v is string => Boolean(v)),
-      )
-      return (
-        <>
-          {fpSlots.length > 1 ? (
-            running ? (
-              <p className='text-xs text-subtle'>
-                {t('正在测 ')}<b className='text-foreground'>{fpSlots.length}</b>{t(' 个账号')}
-                {doneCount ? <>{t('，已完成 ')}<b className='text-foreground'>{doneCount}</b></> : null}{t('。')}
-              </p>
-            ) : (
-              <div className='flex flex-wrap items-center gap-1.5 text-xs text-subtle'>
-                <span>{t('共 {n} 个账号：', { n: fpSlots.length })}</span>
-                {matchCount ? <span><b className='text-success'>{matchCount}</b> {t('一致')}</span> : null}
-                {mismatchCount ? <span><b className='text-destructive'>{mismatchCount}</b> {t('疑似替换')}</span> : null}
-                {driftCount ? <span><b className='text-warning'>{driftCount}</b> {t('存在漂移')}</span> : null}
-                {blindCount ? <span><b className='text-primary-fg'>{blindCount}</b> {t('盲测完成')}</span> : null}
-                {failCount ? <span><b className='text-destructive'>{failCount}</b> {t('异常/失败')}</span> : null}
-                {distinctTopModels.size > 1 ? (
-                  <Badge variant='destructive' shape='tag' className='ml-1'>
-                    {t('同渠道多账号指纹不一致')}
-                  </Badge>
-                ) : null}
-              </div>
-            )
-          ) : null}
-          {fpSlots.map(slot => fpSlotBlock(slot))}
-          {!running ? (
-            <NoteBlock>
-              {t('行为指纹基于本地参考库统计学相似度，结果仅供参考；同系列邻近版本、不同思考档位或库外新模型可能出现接近得分。')}
-            </NoteBlock>
-          ) : null}
-        </>
-      )
-    }
-
-    if (running) {
-      const done = slots.length - slots.filter(slot => slot.state === 'running').length
-      return (
-        <>
-          {slots.length > 1 ? (
-            <p className='text-xs text-subtle'>
-              {t('正在测 ')}<b className='text-foreground'>{slots.length}</b>{t(' 个账号')}
-              {done ? <>{t('，已完成 ')}<b className='text-foreground'>{done}</b></> : null}{t('。')}
-            </p>
-          ) : null}
-          {slots.map(slot => slotBlock(slot))}
-        </>
-      )
-    }
-    const okCount = slots.filter(isOk).length
-    return (
-      <>
-        {slots.length > 1 ? (
-          <p className='text-xs text-subtle'>
-            <b className={okCount ? 'text-success' : 'text-foreground'}>{okCount}</b>{t(' 成功 ·')}
-            <b className={slots.length - okCount ? 'text-destructive' : 'text-foreground'}> {slots.length - okCount}</b>{t(' 失败')}
-          </p>
-        ) : null}
-        {slots.map(slot => slotBlock(slot))}
-        {okCount === 0 ? (
-          <NoteBlock>
-            {t('两边原因不一样时各自处理。如果')}<b className='text-foreground'>{t('同一条错误出现在所有账号上')}</b>{t('，通常就不是账号问题了：先确认这个模型还在上游目录里（「获取模型」刷一次），再看默认绑定指向的上游模型对不对。')}
-          </NoteBlock>
-        ) : null}
-      </>
-    )
-  }
 
   return (
     <Dialog open onOpenChange={next => { if (!next) onClose() }}>
@@ -1058,13 +558,12 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
           <DialogTitle>{t('测试模型')}{modelTag}</DialogTitle>
         </DialogHeader>
         <DialogBody>
-          {/* 模式切换：仅对对话模型展示 */}
           {!isNonChat ? (
             <div className='flex flex-wrap items-center justify-between gap-2'>
               <SegmentedControl
                 aria-label={t('测试模式')}
                 value={mode}
-                onValueChange={val => setMode(val as ModelTestMode)}
+                onValueChange={val => handleModeChange(val as ModelTestMode)}
                 options={[
                   { value: 'connectivity', label: t('连通性测试') },
                   { value: 'fingerprint', label: t('指纹检测') },
@@ -1078,13 +577,12 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
             </div>
           ) : null}
 
-          {/* 目标行 */}
           <div className='flex items-center gap-2 rounded-md border border-border bg-surface-inset px-3 py-2.5'>
             <span className='min-w-0 flex-1 truncate font-mono text-[12.5px] font-semibold text-primary-fg'
               title={model.id}>{model.id}</span>
             <Badge shape='tag' variant='brand'>{providerLabelOf(provider)}</Badge>
             <Badge shape='tag' variant='outline'>
-              {customSource.isCustom(provider) ? t('自定义家') : (SOURCE_LABEL[model.source] || t('来源未知'))}
+              {customSource.isCustom(provider) ? t('自定义家') : sourceLabelOf(model.source)}
             </Badge>
             <Tooltip>
               <TooltipTrigger render={<span className='tip-q' tabIndex={0} aria-label={t('本次测试的发送口径')} />}>?</TooltipTrigger>
@@ -1099,6 +597,47 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
 
           {mode === 'fingerprint' && !isNonChat ? (
             <div className='flex flex-col gap-3'>
+              {savedFingerprint ? (() => {
+                const savedMeta = fingerprintVerdictMeta(savedFingerprint.verdict)
+                const savedProb = typeof savedFingerprint.probability === 'number'
+                  ? `${Math.round(savedFingerprint.probability * 100)}%`
+                  : ''
+                const stale = isFingerprintStale(savedFingerprint, bankStatus?.built_at)
+                return (
+                  <div className='flex flex-col gap-1.5 rounded-md border border-border bg-surface-2 px-3 py-2.5 text-xs'>
+                    <div className='flex flex-wrap items-center gap-2'>
+                      <span className='font-medium text-foreground'>{t('已固化指纹')}</span>
+                      <Badge variant={savedMeta.variant} shape='tag'>{savedMeta.label}</Badge>
+                      {savedProb ? <span className='font-mono text-[11px] text-subtle'>{savedProb}</span> : null}
+                      {savedFingerprint.topModel ? (
+                        <span className='min-w-0 truncate text-subtle'>{savedFingerprint.topModel}</span>
+                      ) : null}
+                      <span className='ml-auto font-mono text-[11px] text-subtle'>{savedFingerprint.at}</span>
+                      <Button
+                        variant='ghost'
+                        size='2xs'
+                        type='button'
+                        onClick={() => {
+                          void clearLastFingerprint(provider, target.id).then(ok => {
+                            if (ok) toast(t('已清除该模型的指纹标记'))
+                            else toast(t('清除指纹标记失败，请稍后重试'), 'err')
+                          })
+                        }}
+                      >
+                        {t('清除标记')}
+                      </Button>
+                    </div>
+                    {savedFingerprint.summary ? (
+                      <p className='text-[11.5px] leading-[1.55] text-subtle'>{savedFingerprint.summary}</p>
+                    ) : null}
+                    {stale ? (
+                      <p className='text-[11.5px] leading-[1.55] text-warning'>
+                        {t('指纹参考库已更新，当前仍保留旧标记，可按需重新探测以刷新。')}
+                      </p>
+                    ) : null}
+                  </div>
+                )
+              })() : null}
               <div className='grid grid-cols-1 gap-4 sm:grid-cols-2'>
                 <div className='flex flex-col gap-1.5'>
                   <div className='flex items-center gap-1.5'>
@@ -1108,19 +647,30 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
                       <TooltipContent>{t('默认不指定（盲测），仅用于核对最匹配结果是否与标称一致，不影响候选排名。')}</TooltipContent>
                     </Tooltip>
                   </div>
-                  <Select value={refModel} onValueChange={next => setRefModel(String(next))}>
-                    <SelectTrigger id='model-test-fp-ref' className='w-full'>
-                      <SelectValue className='min-w-0 truncate'>{refModelLabel}</SelectValue>
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value={REF_UNSET}>{t('暂不指定（盲测）')}</SelectItem>
-                      {bankModels.map(item => (
-                        <SelectItem key={item.id} value={item.id}>
-                          {item.display_name || item.id}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
+                  <Combobox items={refModelOptions} value={selectedRefOption}
+                    inputValue={refModelSearch} onInputValueChange={setRefModelSearch}
+                    onOpenChange={() => setRefModelSearch('')}
+                    itemToStringLabel={item => item.label} itemToStringValue={item => item.value}
+                    isItemEqualToValue={(item, current) => item.value === current.value}
+                    filter={(item, query) => matchesFingerprintRefModel(item, query)}
+                    onValueChange={item => { if (item) setRefModel(item.value) }}>
+                    <ComboboxTrigger id='model-test-fp-ref' className='w-full' title={refModelLabel}>
+                      <ComboboxValue>
+                        <span className='min-w-0 truncate'>{refModelLabel}</span>
+                      </ComboboxValue>
+                    </ComboboxTrigger>
+                    <ComboboxContent>
+                      <ComboboxInput placeholder={t('搜索模型…')} aria-label={t('搜索模型…')} autoComplete='off' />
+                      <ComboboxEmpty>{t('没有匹配的选项')}</ComboboxEmpty>
+                      <ComboboxList>
+                        {(item: FingerprintRefOption) => (
+                          <ComboboxItem key={item.value} value={item} title={item.label}>
+                            {item.label}
+                          </ComboboxItem>
+                        )}
+                      </ComboboxList>
+                    </ComboboxContent>
+                  </Combobox>
                 </div>
 
                 <div className='flex flex-col gap-1.5'>
@@ -1128,7 +678,7 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
                     <Label htmlFor='model-test-fp-rounds'>{t('探测轮数')}</Label>
                     <Tooltip>
                       <TooltipTrigger render={<span className='tip-q' tabIndex={0} aria-label={t('探测轮数说明')} />}>?</TooltipTrigger>
-                      <TooltipContent>{t('每轮开独立新会话发 1 条随机整数探针。默认 2 轮兼顾速度与排序；选 3 轮或在结果页点「补测 1 轮」补齐至 3 轮可计算闭集校准置信度。')}</TooltipContent>
+                      <TooltipContent>{t('每轮开独立新会话发 1 条随机整数探针。默认 3 轮可直接计算闭集校准置信度；选 1～2 轮可加快速度，也可在结果页点「补测 1 轮」补齐至 3 轮。')}</TooltipContent>
                     </Tooltip>
                   </div>
                   <Select value={probeRoundsKey} onValueChange={next => setProbeRoundsKey(String(next))}>
@@ -1144,7 +694,6 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
                 </div>
               </div>
 
-              {/* 本地指纹库状态条 + 可折叠探针示例 */}
               <Collapsible open={probePreviewOpen} onOpenChange={setProbePreviewOpen}>
                 <div className='flex flex-wrap items-center gap-2 rounded-md border border-hairline bg-surface-2 px-3 py-2 text-[11.5px] text-subtle'>
                   <span className='min-w-0 truncate'>
@@ -1205,7 +754,15 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
                 <Label htmlFor='model-test-prompt'>
                   {isImage
                     ? (isImageEdit ? t('编辑指令') : t('生图提示词'))
-                    : isEmbedding ? t('测试文本') : isRerank ? t('测试查询') : isDecision ? t('测试材料') : t('用户提示词')}
+                    : isEmbedding
+                      ? t('测试文本')
+                      : isRerank
+                        ? t('测试查询')
+                        : isDecision
+                          ? t('测试材料')
+                          : isTranscription
+                            ? t('可选转写提示词')
+                            : t('用户提示词')}
                 </Label>
                 <Textarea id='model-test-prompt' rows={2} maxLength={MAX_PROMPT_CHARS}
                   placeholder={
@@ -1219,7 +776,9 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
                           ? t('留空用默认查询，系统会自动附带两条对比文档测试重排打分')
                           : isDecision
                             ? t('留空用默认文本，系统会自动附带是非题与分类选择题测试决策评估与协议互转')
-                            : t('留空用默认问候「你好」')
+                            : isTranscription
+                              ? t('留空即可，系统会自动上传内置短测试音频验证转写接口连通性')
+                              : t('留空用默认问候「你好」')
                   }
                   value={prompt}
                   onChange={event => setPrompt(event.currentTarget.value)} />
@@ -1252,7 +811,9 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
                           ? t('使用 POST /v1/rerank 接口测试重排模型的相关度排序与连通性。')
                           : isDecision
                             ? t('可任选 OpenAI Decisions（/v1/decisions）或 System One（/v1/systemone）测试决策评估；与上游协议不同时将自动执行双向协议互转。')
-                            : t('按所选网关对话协议组装请求并校验响应转换（Chat Completions / Responses / Anthropic Messages / Gemini）。')}
+                            : isTranscription
+                              ? t('使用 POST /v1/audio/transcriptions 上传内置短测试音频，验证语音转写模型与上游接口的连通性。')
+                              : t('按所选网关对话协议组装请求并校验响应转换（Chat Completions / Responses / Anthropic Messages / Gemini）。')}
                   </TooltipContent>
                 </Tooltip>
               </div>
@@ -1272,7 +833,7 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
                 <Label htmlFor='model-test-proxy'>{t('测试节点')}</Label>
                 <Tooltip>
                   <TooltipTrigger render={<span className='tip-q' tabIndex={0} aria-label={t('测试节点的说明')} />}>?</TooltipTrigger>
-                  <TooltipContent>{t('仅本次测试临时生效，不修改账号保存的代理配置。可选「网络代理」页里的节点或强制直连。')}</TooltipContent>
+                  <TooltipContent>{t('仅本次测试临时生效，不修改账号保存的代理配置。可选系统代理、直连或「网络代理」页里的节点。')}</TooltipContent>
                 </Tooltip>
               </div>
               <Select value={proxy} onValueChange={next => setProxy(String(next))}>
@@ -1289,10 +850,10 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
           </div>
 
           {!isNonChat ? (
-            <div className='grid grid-cols-2 gap-4'>
+            <div className='grid grid-cols-1 gap-4 sm:grid-cols-3'>
               <div className='flex flex-col gap-1.5'>
                 <Label htmlFor='model-test-reasoning'>{t('思考等级')}</Label>
-                <Select value={reasoning} onValueChange={next => setReasoning(String(next))}>
+                <Select value={reasoning} onValueChange={next => { reasoningTouchedRef.current = true; setReasoning(String(next)) }}>
                   <SelectTrigger id='model-test-reasoning' className='w-full'>
                     <SelectValue className='min-w-0 truncate'>
                       {reasoning ? t('{level}（本次指定）', { level: reasoning }) : followLabel}
@@ -1308,17 +869,68 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
               </div>
               <div className='flex flex-col gap-1.5'>
                 <div className='flex items-center gap-1.5'>
+                  <Label htmlFor='model-test-timeout'>{t('超时时间（秒）')}</Label>
+                  <Tooltip>
+                    <TooltipTrigger render={<span className='tip-q' tabIndex={0} aria-label={t('超时时间的说明')} />}>?</TooltipTrigger>
+                    <TooltipContent>
+                      {mode === 'fingerprint'
+                        ? t('单轮探针的超时上限（默认 360 秒，可设 10～600 秒），多轮检测按每轮单独计时。')
+                        : t('单次测试的超时上限（默认 180 秒，可设 10～600 秒）。')}
+                    </TooltipContent>
+                  </Tooltip>
+                </div>
+                <Input
+                  id='model-test-timeout'
+                  type='number'
+                  min={MIN_TIMEOUT_SECS}
+                  max={MAX_TIMEOUT_SECS}
+                  step={1}
+                  placeholder={String(defaultTestTimeoutSecs(mode))}
+                  value={timeoutInput}
+                  onChange={event => {
+                    const next = event.currentTarget.value
+                    timeoutTouchedRef.current = next.trim().length > 0
+                    setTimeoutInput(next)
+                  }}
+                />
+              </div>
+              <div className='flex flex-col gap-1.5'>
+                <div className='flex items-center gap-1.5'>
                   <Label htmlFor='model-test-stream'>{t('流式请求')}</Label>
                   <Tooltip>
                     <TooltipTrigger render={<span className='tip-q' tabIndex={0} aria-label={t('流式请求的说明')} />}>?</TooltipTrigger>
                     <TooltipContent>{t('默认开，与真实请求一致：可同时验证 SSE 链路与首字延迟。')}</TooltipContent>
                   </Tooltip>
                 </div>
-                <Switch id='model-test-stream' checked={stream}
-                  onCheckedChange={value => setStream(Boolean(value))} />
+                <div className='flex h-9 items-center'>
+                  <Switch id='model-test-stream' checked={stream}
+                    onCheckedChange={value => setStream(Boolean(value))} />
+                </div>
               </div>
             </div>
-          ) : null}
+          ) : (
+            <div className='grid grid-cols-2 gap-4'>
+              <div className='flex flex-col gap-1.5'>
+                <div className='flex items-center gap-1.5'>
+                  <Label htmlFor='model-test-timeout'>{t('超时时间（秒）')}</Label>
+                  <Tooltip>
+                    <TooltipTrigger render={<span className='tip-q' tabIndex={0} aria-label={t('超时时间的说明')} />}>?</TooltipTrigger>
+                    <TooltipContent>{t('单次测试的超时上限（默认 180 秒，可设 10～600 秒）。')}</TooltipContent>
+                  </Tooltip>
+                </div>
+                <Input
+                  id='model-test-timeout'
+                  type='number'
+                  min={MIN_TIMEOUT_SECS}
+                  max={MAX_TIMEOUT_SECS}
+                  step={1}
+                  placeholder={String(DEFAULT_TIMEOUT_SECS)}
+                  value={timeoutInput}
+                  onChange={event => setTimeoutInput(event.currentTarget.value)}
+                />
+              </div>
+            </div>
+          )}
 
           <div className='flex flex-col gap-1.5'>
             <div className='flex items-center gap-2'>
@@ -1353,35 +965,6 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
             {mode === 'fingerprint' && !isNonChat ? t('开始指纹检测') : t('开始测试')}
           </Button>
         </DialogFooter>
-
-        {/* ── 结果层：叠在参数层之上的一层 ── */}
-        <Dialog open={hasResults} onOpenChange={next => { if (!next) closeResults() }}>
-          <DialogContent overlayForceRender className='w-[min(700px,calc(100vw-48px))]'>
-            <DialogHeader>
-              <DialogTitle>
-                {running
-                  ? (resultMode === 'fingerprint' ? t('指纹检测中…') : t('测试中…'))
-                  : (resultMode === 'fingerprint' ? t('指纹检测结果') : t('测试结果'))}
-                {modelTag}
-              </DialogTitle>
-            </DialogHeader>
-            <DialogBody>{results()}</DialogBody>
-            <DialogFooter className='justify-end'>
-              {running ? (
-                <>
-                  <span className='mr-auto text-xs text-subtle'>{t('关闭即中止')}</span>
-                  <Button variant='outline' onClick={() => abort()}>{t('中止测试')}</Button>
-                  <Button variant='default' disabled>{resultMode === 'fingerprint' ? t('检测中…') : t('测试中…')}</Button>
-                </>
-              ) : (
-                <>
-                  <Button variant='outline' onClick={closeResults}>{t('关闭')}</Button>
-                  <Button variant='default' onClick={run}>{t('再测一次')}</Button>
-                </>
-              )}
-            </DialogFooter>
-          </DialogContent>
-        </Dialog>
       </DialogContent>
     </Dialog>
   )

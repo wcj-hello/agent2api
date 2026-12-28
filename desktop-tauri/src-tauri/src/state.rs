@@ -57,6 +57,10 @@ pub struct WindowState {
     pub close_to_tray: AtomicBool,
     /// 轻量模式：关窗时销毁窗口（释放 WebView2 内存）而不是隐藏
     pub lightweight: AtomicBool,
+    /// macOS 是否隐藏顶部菜单栏托盘图标（内部取反存储以配合 Default = false → 默认显示托盘）
+    hide_tray_icon: AtomicBool,
+    /// macOS 隐藏到托盘时是否同时隐藏底部程序坞（Dock）图标
+    hide_dock_when_minimized: AtomicBool,
     /// 主窗口当前是否处于隐藏或最小化状态（用于去重派发显隐变更事件）。
     hidden: AtomicBool,
     /// 窗口重建期间保留托盘请求，页面就绪后只领取一次。
@@ -79,6 +83,15 @@ pub struct WindowState {
     browser_exited: Arc<Notify>,
     /// 是否已收到 WebView2 Evergreen 运行时热更新通知（`NewBrowserVersionAvailable`）。
     webview_update_pending: AtomicBool,
+    /// 主窗口是否已进入 WebView2 连续崩溃熔断待恢复态（收起失效黑屏壳、等待用户重置）。
+    webview_circuit_broken: AtomicBool,
+    /// WebView2 熔断恢复原生提示框当前是否已弹出（同一轮熔断只弹一次，防止重复堆叠）。
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    webview_recovery_dialog_open: AtomicBool,
+    /// 建窗后已应用自定义还原位置，待真正展示窗口时再执行最大化（避免 Windows 隐藏态提前弹出）。
+    pending_maximize: AtomicBool,
+    /// 主窗口几何状态（位置、尺寸、最大化）追踪与持久化。
+    pub geometry: crate::window_state::WindowGeometryTracker,
 }
 
 impl WindowState {
@@ -90,12 +103,41 @@ impl WindowState {
         self.close_to_tray.load(Ordering::SeqCst)
     }
 
+    pub fn set_pending_maximize(&self, value: bool) {
+        self.pending_maximize.store(value, Ordering::SeqCst);
+    }
+
+    pub fn is_pending_maximize(&self) -> bool {
+        self.pending_maximize.load(Ordering::SeqCst)
+    }
+
+    pub fn take_pending_maximize(&self) -> bool {
+        self.pending_maximize.swap(false, Ordering::SeqCst)
+    }
+
     pub fn set_lightweight(&self, value: bool) {
         self.lightweight.store(value, Ordering::SeqCst);
     }
 
     pub fn lightweight(&self) -> bool {
         self.lightweight.load(Ordering::SeqCst)
+    }
+
+    pub fn set_show_tray_icon(&self, value: bool) {
+        self.hide_tray_icon.store(!value, Ordering::SeqCst);
+    }
+
+    pub fn show_tray_icon(&self) -> bool {
+        !self.hide_tray_icon.load(Ordering::SeqCst)
+    }
+
+    pub fn set_hide_dock_when_minimized(&self, value: bool) {
+        self.hide_dock_when_minimized.store(value, Ordering::SeqCst);
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn hide_dock_when_minimized(&self) -> bool {
+        self.hide_dock_when_minimized.load(Ordering::SeqCst)
     }
 
     pub fn set_hidden(&self, value: bool) -> bool {
@@ -246,6 +288,25 @@ impl WindowState {
     pub fn clear_webview_update_pending(&self) {
         self.webview_update_pending.store(false, Ordering::SeqCst);
     }
+
+    pub fn set_webview_circuit_broken(&self, value: bool) -> bool {
+        self.webview_circuit_broken.swap(value, Ordering::SeqCst)
+    }
+
+    pub fn is_webview_circuit_broken(&self) -> bool {
+        self.webview_circuit_broken.load(Ordering::SeqCst)
+    }
+
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub fn begin_webview_recovery_dialog(&self) -> bool {
+        !self.webview_recovery_dialog_open.swap(true, Ordering::SeqCst)
+    }
+
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub fn finish_webview_recovery_dialog(&self) {
+        self.webview_recovery_dialog_open
+            .store(false, Ordering::SeqCst);
+    }
 }
 
 /// 一次进行中的登录的可取消信号与前端请求追踪标识。
@@ -290,6 +351,7 @@ pub struct AppState {
     pub login: Mutex<Option<ActiveLogin>>,
     pub login_cancel: Mutex<Option<PendingLoginControl>>,
     pub window: WindowState,
+    pub deep_links: crate::deep_link::DeepLinkQueue,
     pub(crate) exit: Arc<crate::exit::Coordinator>,
 }
 
@@ -344,5 +406,17 @@ mod tests {
         assert!(state.webview_update_pending());
         state.clear_webview_update_pending();
         assert!(!state.webview_update_pending());
+
+        // 熔断与恢复弹窗防重入状态原子切换
+        assert!(!state.is_webview_circuit_broken());
+        assert!(!state.set_webview_circuit_broken(true));
+        assert!(state.is_webview_circuit_broken());
+        assert!(state.begin_webview_recovery_dialog());
+        assert!(!state.begin_webview_recovery_dialog());
+        state.finish_webview_recovery_dialog();
+        assert!(state.begin_webview_recovery_dialog());
+        state.finish_webview_recovery_dialog();
+        assert!(state.set_webview_circuit_broken(false));
+        assert!(!state.is_webview_circuit_broken());
     }
 }

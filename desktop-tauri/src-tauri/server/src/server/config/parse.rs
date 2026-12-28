@@ -76,6 +76,24 @@ pub(super) fn env_strip_newline_keepalive() -> bool {
     switch_on_from_env_text(std::env::var("AGENT2API_STRIP_NEWLINE_KEEPALIVE").ok().as_deref())
 }
 
+/// 环境变量 `AGENT2API_ALLOW_API_KEY_MANAGEMENT` 的覆写值：
+/// 仅认 `1`/`true` -> `Some(true)`、`0`/`false` -> `Some(false)`，其余或未设置返回 `None`。
+pub(crate) fn env_allow_api_key_management() -> Option<bool> {
+    bool_override_from_env_text(
+        std::env::var("AGENT2API_ALLOW_API_KEY_MANAGEMENT")
+            .ok()
+            .as_deref(),
+    )
+}
+
+pub(super) fn bool_override_from_env_text(raw: Option<&str>) -> Option<bool> {
+    match raw.map(|value| value.trim().to_ascii_lowercase()).as_deref() {
+        Some("1") | Some("true") => Some(true),
+        Some("0") | Some("false") => Some(false),
+        _ => None,
+    }
+}
+
 /// 环境变量 `AGENT2API_AUTO_CONTINUE` 的读法（**默认关**）。
 ///
 /// 判据与 `AGENT2API_STRIP_NEWLINE_KEEPALIVE` 共用一份（[`switch_on_from_env_text`]），
@@ -580,6 +598,10 @@ pub(super) fn routing_from(map: &Map<String, Value>) -> RoutingSettings {
             defaults.breaker_success_threshold,
             ROUTING_BREAKER_MIN_SUCCESS,
             ROUTING_BREAKER_MAX_SUCCESS,
+        ),
+        provider_prefixed_models: bool_field(
+            KEY_ROUTING_PROVIDER_PREFIXED_MODELS,
+            defaults.provider_prefixed_models,
         ),
     }
 }

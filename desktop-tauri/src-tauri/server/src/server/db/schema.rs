@@ -133,6 +133,10 @@ pub const RESERVED_KV_KEYS: &[&str] = &[
     // 只在内存，重启后浏览器带着还在的 cookie 撞 401，而 401 又不清 cookie，
     // 现场表现为「同一把对不上任何登录的指纹反复出现几十次」。
     "panelAccessSessions",
+    // 面板登录防爆破与 IP 黑名单（server::access::ip_blacklist）：配置、当前封禁列表与递增记录。
+    "panelIpBlacklist",
+    // 全局 IP 白名单（server::access::ip_whitelist）：开关、生效范围、回环豁免与规则列表。
+    "panelIpWhitelist",
     // ALTCHA 机器人校验的 HMAC 密钥（server::altcha）：首次签发 challenge
     // 时生成并落库，只经 HMAC 使用、从不外发。属于「其它零散状态」，
     // 配置写入绝不能动它。
@@ -221,6 +225,10 @@ pub const RESERVED_KV_KEYS: &[&str] = &[
     // 账号预热配置与排期冷却状态（core::account_warmup），不随普通网关配置保存被清空。
     "accountWarmup",
     "accountWarmupState",
+    // Codex 重置卡未决兑换记录（防网络超时重试重复扣卡，core::providers::codex_subscription::reset_credits）。
+    "codexResetCreditPending",
+    // 模型行为指纹持久化探测结果（core::fingerprint::records）：本地探测记录，不进云同步，也不能在保存网关配置时被清空。
+    "modelFingerprintRecords",
 ];
 
 /// 这个键是否属于「其它零散状态」（即不归网关配置管）。
@@ -404,7 +412,24 @@ pub fn is_reserved(key: &str) -> bool {
 /// `requests` 增加 `downstream_request_id` 与 `upstream_request_id` 两列：前者来自
 /// 客户端请求头（x-request-id / cf-ray），后者来自上游响应头；都保留来源头名，
 /// 空串表示旧行或没采到。请求日志的「请求 ID」列与详情用它们对账上游。
-pub const SCHEMA_VERSION: i64 = 46;
+/// ── 版本 48：报表 24 小时趋势覆盖索引补齐测速列 ──────────────
+/// 近 24 小时趋势新增「输出速度（tok/s）」折线，重建 `idx_requests_summary` 覆盖
+/// `is_stream` / `decode_tokens` / `decode_ms` / `decode_status` / `duration_ms` /
+/// `first_response_ms`，保持纯索引扫描、避免在共享连接锁内逐行回表。
+/// ── 版本 49：请求日志与报表清理分离标记列 ────────────────────
+/// `requests` 增加 `log_cleared` 与 `stats_cleared` 两列（默认 0）：支持在清理
+/// 请求日志时独立保留报表模块的完整数据（含按天汇总、热力图、缓存命中率与近 24
+/// 小时趋势），或独立重置报表而保留请求明细。
+/// ── 版本 51：报表覆盖索引补齐与按天客户端 IP 汇总列 ──────────
+/// `request_daily` 增加 `client_ip_stats` 列（默认 `'[]'`），将客户端 IP 统计收进
+/// 按天聚合表，避免每次打开报表都扫描全量 `requests` 明细；同时重建
+/// `idx_requests_summary` 纳入 `stats_cleared` 与 `cost_usd`，保持缓存窗口、24 小时
+/// 趋势与热力图纯索引扫描（零回表）。
+/// ── 版本 52：请求日志索引纳入 log_cleared ──────────────────────
+/// v49 引入 `log_cleared` 列后，请求日志的总数、分页、分项计数与 5 组下拉筛选
+/// `GROUP BY` 均附带 `WHERE log_cleared = 0`，将 `log_cleared` 作为尾列补入 13 个
+/// 请求日志索引，恢复纯覆盖索引扫描（零回表）并保持非 `log_cleared` 查询完全兼容。
+pub const SCHEMA_VERSION: i64 = 52;
 
 /// 版本 1 的全部表与索引：改造前所有 JSON / JSONL 文件的对应形态。
 ///
@@ -1161,8 +1186,69 @@ fn apply_version(
         44 => v44_upgrade_request_speed_status(conn),
         45 => v45_upgrade_local_direct_device_cols(conn),
         46 => v46_upgrade_request_ids(conn),
+        47 => v47_upgrade_task_plugins_captcha(conn),
+        48 => conn.execute_batch(include_str!("schema_summary_speed_index.sql")),
+        49 => v49_upgrade_request_clear_flags(conn),
+        50 => v50_upgrade_request_client_ip(conn),
+        51 => v51_upgrade_report_perf(conn),
+        52 => conn.execute_batch(include_str!("schema_v52_log_cleared_indexes.sql")),
         _ => Ok(()),
     }
+}
+
+/// 版本 51：为 `request_daily` 补齐 `client_ip_stats` 列并升级 `idx_requests_summary` 覆盖索引。
+fn v51_upgrade_report_perf(conn: &Connection) -> rusqlite::Result<()> {
+    let has_col: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('request_daily') WHERE name = 'client_ip_stats'",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_col == 0 {
+        conn.execute_batch(
+            "ALTER TABLE request_daily ADD COLUMN client_ip_stats TEXT NOT NULL DEFAULT '[]';",
+        )?;
+    }
+    conn.execute_batch(include_str!("schema_v51_report_perf.sql"))
+}
+
+/// 版本 50：为 `requests` 补齐 `client_ip` 列，记录直连客户端 IP（用于日志与报表排查）。
+fn v50_upgrade_request_client_ip(conn: &Connection) -> rusqlite::Result<()> {
+    let has_col: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('requests') WHERE name = 'client_ip'",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_col == 0 {
+        conn.execute_batch(
+            "ALTER TABLE requests ADD COLUMN client_ip TEXT NOT NULL DEFAULT '';",
+        )?;
+    }
+    Ok(())
+}
+
+/// 版本 49：为 `requests` 增加 `log_cleared` 与 `stats_cleared` 列，支持请求日志与报表独立清理。
+fn v49_upgrade_request_clear_flags(conn: &Connection) -> rusqlite::Result<()> {
+    let has_log_cleared: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('requests') WHERE name = 'log_cleared'",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_log_cleared == 0 {
+        conn.execute_batch(
+            "ALTER TABLE requests ADD COLUMN log_cleared INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+    let has_stats_cleared: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('requests') WHERE name = 'stats_cleared'",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_stats_cleared == 0 {
+        conn.execute_batch(
+            "ALTER TABLE requests ADD COLUMN stats_cleared INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+    Ok(())
 }
 
 /// 版本 46：为 `requests` 补齐上下游 request id 两列（请求日志的请求 ID 列与详情）。
@@ -1191,6 +1277,31 @@ fn v46_upgrade_request_ids(conn: &Connection) -> rusqlite::Result<()> {
     if has_upstream == 0 {
         conn.execute_batch(
             "ALTER TABLE requests ADD COLUMN upstream_request_id TEXT NOT NULL DEFAULT '';",
+        )?;
+    }
+    Ok(())
+}
+
+/// 版本 47：为 `task_plugins` 补充人机验证权限声明与用户开关列。
+fn v47_upgrade_task_plugins_captcha(conn: &Connection) -> rusqlite::Result<()> {
+    let has_declares: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('task_plugins') WHERE name = 'declares_captcha'",
+        [],
+        |row| row.get(0),
+    )?;
+    let has_allowed: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('task_plugins') WHERE name = 'captcha_allowed'",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_declares == 0 {
+        conn.execute_batch(
+            "ALTER TABLE task_plugins ADD COLUMN declares_captcha INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+    if has_allowed == 0 {
+        conn.execute_batch(
+            "ALTER TABLE task_plugins ADD COLUMN captcha_allowed INTEGER NOT NULL DEFAULT 1;",
         )?;
     }
     Ok(())

@@ -35,6 +35,7 @@ pub mod catalog;
 mod compatibility;
 pub(crate) mod error_rules;
 mod errors;
+pub mod export;
 mod gemini_signatures;
 pub(crate) mod icon_store;
 mod install;
@@ -70,10 +71,15 @@ pub(crate) mod usage_policy;
 pub(crate) mod wasm;
 pub use registry::dynamic_login;
 pub use wasm::owns as is_wasm_provider;
+pub use wasm::webview_capture::{
+    parse_runtime_rule as parse_webview_capture_rule,
+    CaptureRule as WebviewCaptureRule,
+};
 pub use wasm::desktop_launch::local as desktop_launch_local;
 pub use wasm::antigravity_acp::{
     run_mcp_stdio_bridge as run_antigravity_mcp_bridge,
     run_tool_gate as run_antigravity_tool_gate,
+    should_run_mcp_stdio_bridge as should_run_antigravity_mcp_bridge,
     INTERNAL_BRIDGE_ARG as ANTIGRAVITY_MCP_BRIDGE_ARG,
     INTERNAL_TOOL_GATE_ARG as ANTIGRAVITY_TOOL_GATE_ARG,
 };
@@ -94,6 +100,7 @@ pub use install::{
 pub use pack_view::{provider_icons, provider_icons_with_rev};
 pub use registry::{install as install_provider, installed_ids, lookup, lookup_ready, remove, clear};
 pub use registry::{serves as serves_provider};
+pub(crate) use registry::is_switching;
 pub use rpc::{HostOptions, RpcAdapter};
 pub(crate) use rpc_cache::meta as model_catalog_meta;
 pub use management::{
@@ -108,6 +115,63 @@ pub(crate) use process::redact as redact_diagnostic;
 /// 当前平台的目标三元组（界面提示「下载哪个平台的包」用）。
 pub fn host_target() -> String {
     rpc::target_triple()
+}
+
+/// 已加载 WASM 插件在 wasm.json 中静态声明的关键词替换规则。
+#[derive(Clone, Debug)]
+pub struct DeclaredPluginSanitizeRules {
+    pub provider_id: String,
+    pub rules: Vec<crate::server::core::sanitize::SanitizeRule>,
+    pub compiled: std::sync::Arc<crate::server::core::sanitize::RuleSet>,
+}
+
+/// 列出所有已就绪且声明了 sanitize_rules 的提供商插件（按 provider_id 排序）。
+pub fn declared_sanitize_rules() -> Vec<DeclaredPluginSanitizeRules> {
+    let mut items = Vec::new();
+    for provider in installed_ids() {
+        if !serves_provider(&provider) {
+            continue;
+        }
+        let Some(host) = runtime::host_for_provider(&provider).filter(|host| host.ready()) else {
+            continue;
+        };
+        let Some(options) = host.options.wasm.as_ref() else {
+            continue;
+        };
+        let Some(compiled) = options.sanitize_ruleset.as_ref() else {
+            continue;
+        };
+        if options.manifest.sanitize_rules.is_empty() {
+            continue;
+        }
+        items.push(DeclaredPluginSanitizeRules {
+            provider_id: provider,
+            rules: options.manifest.sanitize_rules.clone(),
+            compiled: compiled.clone(),
+        });
+    }
+    items.sort_by(|left, right| left.provider_id.cmp(&right.provider_id));
+    items
+}
+
+/// 读取单个提供商插件声明的关键词替换规则与预编译规则集。
+pub fn declared_sanitize_rules_for(
+    provider_id: &str,
+) -> Option<(
+    Vec<crate::server::core::sanitize::SanitizeRule>,
+    std::sync::Arc<crate::server::core::sanitize::RuleSet>,
+)> {
+    let normalized = provider_id.trim().to_ascii_lowercase();
+    if normalized.is_empty() || !serves_provider(&normalized) {
+        return None;
+    }
+    let host = runtime::host_for_provider(&normalized).filter(|host| host.ready())?;
+    let options = host.options.wasm.as_ref()?;
+    let compiled = options.sanitize_ruleset.as_ref()?;
+    if options.manifest.sanitize_rules.is_empty() {
+        return None;
+    }
+    Some((options.manifest.sanitize_rules.clone(), compiled.clone()))
 }
 
 /// 某个 provider 的**展示名**（按已安装包的清单查，不看它是否在跑）。
@@ -225,6 +289,43 @@ pub fn checkin_of(provider: &str) -> Option<proto::CheckinInfo> {
     provider_info(provider)?.checkin
 }
 
+/// 该提供商是否走「分档每日活跃」链路（保活 / 领取 / 保活+领取），而非普通 `checkin.claim`。
+/// 直接复用现有协议字段（`checkin.daily` + 分档 `modes` + `!capabilities.checkin`），不引入新契约。
+pub(super) fn is_daily_activity_provider(info: &proto::ProviderInfo) -> bool {
+    !info.capabilities.checkin
+        && info.checkin.as_ref().is_some_and(|checkin| {
+            checkin.daily
+                && checkin.modes.iter().any(|mode| {
+                    matches!(
+                        mode,
+                        proto::CheckinMode::Keepalive
+                            | proto::CheckinMode::Claim
+                            | proto::CheckinMode::Full
+                    )
+                })
+        })
+}
+
+/// 已加载插件是否声明采用「分档每日活跃」链路。
+pub fn supports_daily_activity(provider: &str) -> bool {
+    provider_info(provider).is_some_and(|info| is_daily_activity_provider(&info))
+}
+
+/// 当前已加载且申报了分档每日活跃（或每日保活面板）的提供商清单。
+pub fn daily_activity_providers() -> Vec<String> {
+    let mut ids: Vec<String> = runtime::provider_infos()
+        .into_iter()
+        .filter(|info| {
+            is_daily_activity_provider(info)
+                || info.admin_panels.contains(&proto::AdminPanel::DailyKeepalive)
+        })
+        .map(|info| info.id.0)
+        .collect();
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
 /// 领取能力未归入新手福利或套餐时，作为独立的手动活动福利展示。
 ///
 /// 排除仅支持分档日活保活（`keepalive`/`claim`/`full`，无普通签到）或仅支持按需领套餐
@@ -236,16 +337,7 @@ fn is_campaign_provider(info: &proto::ProviderInfo) -> bool {
             if checkin.onboarding || checkin.plans || checkin.growth {
                 return false;
             }
-            let daily_activity_only = checkin.daily
-                && !info.capabilities.checkin
-                && checkin.modes.iter().any(|mode| {
-                    matches!(
-                        mode,
-                        proto::CheckinMode::Keepalive
-                            | proto::CheckinMode::Claim
-                            | proto::CheckinMode::Full
-                    )
-                });
+            let daily_activity_only = is_daily_activity_provider(info);
             let on_demand_checkin_only = !checkin.daily
                 && info.capabilities.checkin
                 && checkin.modes.contains(&proto::CheckinMode::Checkin);
@@ -373,6 +465,8 @@ pub struct Host {
     retry_after: StdMutex<Option<std::time::Instant>>,
     /// 连续崩溃次数。
     crashes: StdMutex<u32>,
+    /// 短时间窗口内的累计崩溃记录（即使中途短暂 `init` 成功也不清空，防止震荡重启）。
+    crash_history: StdMutex<lifecycle::CrashHistory>,
     /// 是否已停用（崩溃太多次）。
     disabled: AtomicBool,
     /// 主动关闭后该 Host 不得复活；重新启用由管理层创建新 Host。
@@ -465,6 +559,7 @@ impl Host {
             ready: AtomicBool::new(false),
             retry_after: StdMutex::new(None),
             crashes: StdMutex::new(0),
+            crash_history: StdMutex::new(lifecycle::CrashHistory::default()),
             disabled: AtomicBool::new(false),
             closing: AtomicBool::new(false),
             running: AtomicBool::new(false),
@@ -490,13 +585,19 @@ impl Host {
             .lock()
             .map(|list| list.iter().map(|p| p.id.0.clone()).collect())
             .unwrap_or_default();
+        let consecutive_crashes = self.crashes.lock().map(|c| *c).unwrap_or(0);
+        let recent_crashes = self
+            .crash_history
+            .lock()
+            .map(|mut history| history.recent_count(std::time::Instant::now()))
+            .unwrap_or(0);
         HostStatus {
             // 这里用 try_lock 之外的方式判断「在跑」：`inner` 是 tokio Mutex，
             // 同步上下文不能 await。改用一个原子标志 —— 见 `running` 字段。
             running: self.running.load(Ordering::Acquire),
             ready: self.ready(),
             providers,
-            crashes: self.crashes.lock().map(|c| *c).unwrap_or(0),
+            crashes: consecutive_crashes.max(recent_crashes),
             disabled: self.disabled.load(Ordering::Acquire),
             last_error: if self.options.startup.as_ref().is_some_and(startup::Attempt::pending) { None }
                 else { self.last_error.lock().ok().and_then(|e| e.clone()) },
@@ -871,4 +972,17 @@ impl HostStatus {
             None => "插件未启动".to_string(),
         }
     }
+}
+
+
+/// 判断提供商是否支持桌面端在远端模式下读取本机登录快照并上传到远端网关。
+pub fn supports_remote_desktop_credentials_snapshot(provider: &str) -> bool {
+    wasm::desktop_credentials::supports_remote_snapshot(provider)
+}
+
+/// 读取当前桌面端机器上指定提供商的一次性客户端登录快照文本，供远端模式提交给远端网关。
+pub fn read_remote_desktop_credentials_snapshot(
+    provider: &str,
+) -> Result<(String, String), String> {
+    wasm::desktop_credentials::read_remote_snapshot(provider).map_err(|error| error.message)
 }

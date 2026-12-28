@@ -1,5 +1,6 @@
 import * as React from 'react'
 import { mountOnPage } from '../island-lazy'
+import { IslandErrorBoundary } from '../island-error-boundary'
 import { createRoot } from 'react-dom/client'
 import { Badge, Button, SegmentedControl, Spinner } from '@ui'
 import {
@@ -11,6 +12,8 @@ import { ScheduleTab } from './checkin-schedule-tab'
 import { MakeupTab } from './checkin-makeup-tab'
 import { t } from '../i18n'
 import { RecordsTab } from './checkin-records-tab'
+import { CheckinVoucherCard } from './checkin-voucher-card'
+import { loadVoucher } from './checkin-voucher-store'
 import { pluginTaskRunning } from '../../../ui-shared/plugin-task-types'
 
 /**
@@ -74,6 +77,13 @@ function CheckinPage(): React.ReactElement {
   // 首屏只拉聚合快照；「签到记录」总数已随快照返回，明细切到记录标签再按需加载
   React.useEffect(() => {
     if (!store.loaded) void loadCenter()
+    void loadVoucher()
+    const onPage = (event: Event) => {
+      const detail = (event as CustomEvent<string>).detail
+      if (detail === 'checkin') void loadVoucher()
+    }
+    window.addEventListener('wb:page', onPage)
+    return () => window.removeEventListener('wb:page', onPage)
   }, [])
 
   // 有任务执行中保持 3 秒短轮询；空闲停留在「定时签到」页时仅在接近计划到期点
@@ -164,6 +174,7 @@ function CheckinPage(): React.ReactElement {
   const view: CheckinView = tab === 'center' ? store.centerSection : tab
   const refreshActive = () => {
     void loadCenter(true)
+    void loadVoucher(true)
     if (tab === 'records') void loadRecords()
     else patch({ recordsStale: true })
   }
@@ -211,6 +222,7 @@ function CheckinPage(): React.ReactElement {
           {tab === 'records' ? <RecordsTab /> : null}
         </>
       )}
+      <CheckinVoucherCard hidden={view === 'benefits'} />
     </div>
   )
 }
@@ -246,7 +258,11 @@ function mount(): void {
   if (!section) return
   mounted = true
   section.replaceChildren()
-  createRoot(section).render(<CheckinPage />)
+  createRoot(section).render(
+    <IslandErrorBoundary mode='page' scope='CheckinPage'>
+      <CheckinPage />
+    </IslandErrorBoundary>,
+  )
 }
 
 mountOnPage('checkin', PAGE_SELECTOR, mount)

@@ -11,8 +11,10 @@ mod transport;
 
 use serde_json::{json, Value};
 pub use store::{
-    client_update_channels, initialize, page, remote, session_revision, set_client_update_channels,
-    set_client_version,
+    client_update_channels, client_update_proxy, client_update_schedule, initialize, page, remote,
+    session_revision, set_client_update_channels, set_client_update_proxy,
+    set_client_update_schedule, set_client_version, CLIENT_UPDATE_MAX_INTERVAL,
+    CLIENT_UPDATE_MIN_INTERVAL,
 };
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -33,6 +35,8 @@ where
                     | "remote_stream_open"
                     | "remote_stream_read"
                     | "remote_stream_close"
+                    | "export_accounts"
+                    | "export_account_files"
                     | "export_database"
                     | "import_database"
                     | "direct_credentials"
@@ -51,11 +55,16 @@ where
                     | "save_app_settings"
                     | "get_graphics_settings"
                     | "take_update_check_request"
+                    | "take_deep_link_imports"
                     | "open_release_page"
                     | "client_update_status"
                     | "client_update_check"
                     | "client_update_get_channels"
                     | "client_update_set_channels"
+                    | "client_update_get_schedule"
+                    | "client_update_set_schedule"
+                    | "client_update_get_proxy"
+                    | "client_update_set_proxy"
                     | "client_update_download"
                     | "client_update_progress"
                     | "client_update_cancel"
@@ -63,6 +72,7 @@ where
                     | "update_install_preflight"
                     | "open_update_download_dir"
                     | "pick_desktop_client"
+                    | "read_local_desktop_credentials"
                     | "pick_agent_config_file"
                     | "pick_folder"
                     | "sync_branding_title"
@@ -71,6 +81,14 @@ where
                     | "start_autoclaw_oauth_login"
                     | "login_state"
                     | "cancel_login"
+                    | "float_island_show"
+                    | "float_island_hide"
+                    | "float_island_toggle"
+                    | "float_island_is_visible"
+                    | "float_island_set_bounds"
+                    | "float_island_set_hitbox"
+                    | "float_island_open_main"
+                    | "float_island_open_web"
             )
         {
             invoke.resolver.reject("此操作仅适用于本机网关");
@@ -272,6 +290,8 @@ pub async fn server_action(
                     })?;
                     return Err(error);
                 }
+            } else {
+                crate::float_island::on_remote_server_changed(&app);
             }
             Ok(json!({"restart":restart,"page":page}))
         }

@@ -27,6 +27,9 @@ use super::targets::{
 };
 
 const WARMUP_TIMEOUT: Duration = Duration::from_secs(45);
+const POST_WARMUP_REFRESH_DELAY: Duration = Duration::from_secs(2);
+const POST_WARMUP_ANCHOR_RECHECK_DELAY: Duration = Duration::from_secs(6);
+const POST_WARMUP_REFRESH_TIMEOUT: Duration = Duration::from_secs(20);
 const STAGGER_DELAY: Duration = Duration::from_millis(1200);
 const TICK_INTERVAL: Duration = Duration::from_secs(15);
 const ON_RESET_SCAN_MS: i64 = 5 * 60_000;
@@ -88,6 +91,8 @@ pub struct WarmupStep {
     pub only_full_window: bool,
     pub window_target: WarmupWindowTarget,
     pub check_cooldown_hours: Option<u32>,
+    /// 定时任务与全量「立即预热」时跳过已知需验证/无资格/需重登的账号；单账号手测或点「重试」仍实时探测。
+    pub skip_known_unusable: bool,
 }
 
 fn build_steps_from_config(store: &AccountStore, cfg: &WarmupConfig, enforce_cooldown: bool) -> Vec<WarmupStep> {
@@ -145,6 +150,7 @@ fn build_steps_from_config(store: &AccountStore, cfg: &WarmupConfig, enforce_coo
                     only_full_window: only_full,
                     window_target: cfg.window_target.clone(),
                     check_cooldown_hours: cooldown,
+                    skip_known_unusable: true,
                 });
             }
         }
@@ -225,6 +231,7 @@ fn build_steps_for_manual(store: &AccountStore, req: &ManualWarmupRequest) -> Re
                 only_full_window: req.only_full_window,
                 window_target: window_target.clone(),
                 check_cooldown_hours: None,
+                skip_known_unusable: false,
             });
         }
     }
@@ -296,6 +303,7 @@ pub fn launch_retry(
             only_full_window: false,
             window_target: saved_cfg.window_target.clone(),
             check_cooldown_hours: None,
+            skip_known_unusable: false,
         });
     }
     if steps.is_empty() {
@@ -344,7 +352,6 @@ async fn execute_steps(
 ) -> Result<Detail, String> {
     let snapshots = maint_types::accounts(&store);
     let mut items: Vec<Item> = Vec::with_capacity(steps.len());
-    let mut refreshed_accounts: HashSet<String> = HashSet::new();
     let mut prev_account_id: Option<String> = None;
 
     for (index, step) in steps.iter().enumerate() {
@@ -386,6 +393,36 @@ async fn execute_steps(
             continue;
         }
 
+        let rec = usage_records::load(&step.account_id);
+
+        if let Some(reason) = account_missing_group_reason(&rec, &step.group_id, &step.group_name) {
+            items.push(make_item(
+                step,
+                index,
+                &snapshots,
+                "skipped",
+                "已跳过",
+                reason,
+                step_started.elapsed(),
+            ));
+            continue;
+        }
+
+        if step.skip_known_unusable {
+            if let Some(reason) = account_unusable_reason(&account, &rec) {
+                items.push(make_item(
+                    step,
+                    index,
+                    &snapshots,
+                    "skipped",
+                    "已跳过",
+                    reason,
+                    step_started.elapsed(),
+                ));
+                continue;
+            }
+        }
+
         // 冷却判定（仅满额自动模式）
         if let Some(cooldown_hours) = step.check_cooldown_hours {
             let key = format!("{}:{}", step.account_id, step.group_id);
@@ -410,8 +447,7 @@ async fn execute_steps(
 
         // 仅预热满额（100%）未计时窗口判定
         if step.only_full_window {
-            let rec = usage_records::load(&step.account_id);
-            let fullness = inspect_group_fullness(rec.usage.as_ref(), &step.group_id, &step.window_target);
+            let fullness = inspect_group_fullness(rec.usage.as_ref(), rec.last_success_at, &step.group_id, &step.window_target);
             if fullness == WindowFullness::AlreadyActive {
                 items.push(make_item(
                     step,
@@ -446,14 +482,69 @@ async fn execute_steps(
                 config::update_state(|state| {
                     state.cooldowns.insert(key, now);
                 });
-                refreshed_accounts.insert(step.account_id.clone());
+                let base_msg = format!("{} · {} · 提示词「{}」", step.group_name, step.model, step.prompt);
+                let (change_label, message) = if usage_query::supports_usage(&account) {
+                    tokio::time::sleep(POST_WARMUP_REFRESH_DELAY).await;
+                    let first_reply = tokio::time::timeout(
+                        POST_WARMUP_REFRESH_TIMEOUT,
+                        usage_query::refresh_account_now(&store, &step.account_id),
+                    )
+                    .await;
+                    let first_ok = refresh_reply_succeeded(&first_reply);
+                    let first_after = usage_records::load(&step.account_id);
+                    let mut outcome = verify_warmup_activation(
+                        first_ok,
+                        &rec,
+                        &first_after,
+                        &step.group_id,
+                        &step.window_target,
+                    );
+                    // 刚被本次预热激活的满额窗口通常 used_percent 仍为 0，且 resetsAt 与预热前旧滑动时间不同，
+                    // 单次 2s 刷新无法完成锚定比对；再等待 ≥5s（ANCHOR_MIN_ELAPSED_MS）做一次对照刷新。
+                    if outcome == WarmupVerification::NotYetActivated && first_ok {
+                        tokio::time::sleep(POST_WARMUP_ANCHOR_RECHECK_DELAY).await;
+                        let second_reply = tokio::time::timeout(
+                            POST_WARMUP_REFRESH_TIMEOUT,
+                            usage_query::refresh_account_now(&store, &step.account_id),
+                        )
+                        .await;
+                        let second_ok = refresh_reply_succeeded(&second_reply);
+                        let second_after = usage_records::load(&step.account_id);
+                        let second_outcome = verify_warmup_activation(
+                            second_ok,
+                            &first_after,
+                            &second_after,
+                            &step.group_id,
+                            &step.window_target,
+                        );
+                        if second_outcome != WarmupVerification::Unverified {
+                            outcome = second_outcome;
+                        }
+                    }
+                    match outcome {
+                        WarmupVerification::Activated => ("已启动倒计时", base_msg),
+                        WarmupVerification::NotYetActivated => (
+                            "请求成功，暂未见倒计时",
+                            format!(
+                                "{base_msg}（已刷新额度，{}仍满额且未进入倒计时）",
+                                step.window_target.label()
+                            ),
+                        ),
+                        WarmupVerification::Unverified => (
+                            "预热请求成功",
+                            format!("{base_msg}（未能核验最新额度状态）"),
+                        ),
+                    }
+                } else {
+                    ("预热请求成功", base_msg)
+                };
                 items.push(make_item(
                     step,
                     index,
                     &snapshots,
                     "refreshed",
-                    "已启动倒计时",
-                    format!("{} · {} · 提示词「{}」", step.group_name, step.model, step.prompt),
+                    change_label,
+                    message,
                     step_started.elapsed(),
                 ));
             }
@@ -469,11 +560,6 @@ async fn execute_steps(
                 ));
             }
         }
-    }
-
-    // 预热成功过的账号立即触发一次余额查询，把最新 5h / 每周倒计时同步出来
-    for account_id in &refreshed_accounts {
-        let _ = usage_query::start_queries(&store, Some(account_id), false);
     }
 
     let (refreshed, skipped, failed) = maint_types::summary(&items);
@@ -611,6 +697,75 @@ pub fn spawn(store: AccountStore, upstream: UpstreamService) {
     });
 }
 
+fn account_missing_group_reason(
+    rec: &usage_records::UsageRecord,
+    group_id: &str,
+    group_name: &str,
+) -> Option<String> {
+    if rec.error.is_some() || group_id.trim().is_empty() || group_id == DEFAULT_GROUP_ID {
+        return None;
+    }
+    let usage = rec.usage.as_ref()?.as_object()?;
+    let windows = usage.get("windows").and_then(Value::as_array)?;
+    let mut named_groups = 0usize;
+    let mut matched = false;
+    for row in windows {
+        let Some(obj) = row.as_object() else { continue };
+        if obj.get("aside").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let group = obj.get("group").and_then(Value::as_str).map(str::trim).unwrap_or("");
+        if group.is_empty() {
+            return None;
+        }
+        named_groups += 1;
+        if group.eq_ignore_ascii_case(group_id) {
+            matched = true;
+        }
+    }
+    if named_groups == 0 {
+        return None;
+    }
+    if !matched {
+        if let Some(quotas) = usage.get("modelQuotas").and_then(Value::as_array) {
+            matched = quotas.iter().any(|row| {
+                row.get("group")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .is_some_and(|group| group.eq_ignore_ascii_case(group_id))
+            });
+        }
+    }
+    (!matched).then(|| format!("该账号当前套餐不含「{group_name}」配额分组，自动跳过"))
+}
+
+fn account_unusable_reason(account: &Value, rec: &usage_records::UsageRecord) -> Option<String> {
+    if account.get("needsRelogin").and_then(Value::as_bool) == Some(true) {
+        let reason = account
+            .get("needsReloginReason")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("凭证已失效或需重新授权");
+        return Some(format!("账号需要重新登录（{reason}），自动跳过"));
+    }
+    let err_msg = rec
+        .error
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let provider = account
+        .get("provider")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let label = crate::server::core::account_error_semantics::warmup_skip_label(
+        provider,
+        rec.code.as_deref(),
+    )?;
+    Some(format!("{label}：{}", maint_types::safe_message(err_msg)))
+}
+
 fn has_any_ready_on_reset(
     store: &AccountStore,
     cfg: &WarmupConfig,
@@ -629,11 +784,163 @@ fn has_any_ready_on_reset(
             continue;
         }
         let rec = usage_records::load(&step.account_id);
-        if inspect_group_fullness(rec.usage.as_ref(), &step.group_id, &cfg.window_target)
+        if account_missing_group_reason(&rec, &step.group_id, &step.group_name).is_some() {
+            continue;
+        }
+        if store
+            .public_account_by_id(&step.account_id)
+            .is_some_and(|account| account_unusable_reason(&account, &rec).is_some())
+        {
+            continue;
+        }
+        if inspect_group_fullness(rec.usage.as_ref(), rec.last_success_at, &step.group_id, &cfg.window_target)
             == WindowFullness::FullUnstarted
         {
             return true;
         }
     }
     false
+}
+
+
+fn refresh_reply_succeeded(
+    reply: &Result<Result<Value, usage_query::TargetError>, tokio::time::error::Elapsed>,
+) -> bool {
+    matches!(
+        reply,
+        Ok(Ok(value)) if value.get("queryStatus").and_then(Value::as_str) == Some("success")
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WarmupVerification {
+    Activated,
+    NotYetActivated,
+    Unverified,
+}
+
+fn verify_warmup_activation(
+    refreshed_ok: bool,
+    before: &usage_records::UsageRecord,
+    after: &usage_records::UsageRecord,
+    group_id: &str,
+    target: &WarmupWindowTarget,
+) -> WarmupVerification {
+    if !refreshed_ok || after.error.is_some() || after.last_success_at <= 0 {
+        return WarmupVerification::Unverified;
+    }
+    if before.last_success_at > 0 && after.last_success_at <= before.last_success_at {
+        return WarmupVerification::Unverified;
+    }
+    match inspect_group_fullness(after.usage.as_ref(), after.last_success_at, group_id, target) {
+        WindowFullness::AlreadyActive => WarmupVerification::Activated,
+        WindowFullness::FullUnstarted => WarmupVerification::NotYetActivated,
+        WindowFullness::Unknown => WarmupVerification::Unverified,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_usage_record() -> usage_records::UsageRecord {
+        usage_records::UsageRecord {
+            usage: None,
+            error: None,
+            diagnostics: None,
+            code: None,
+            remaining: None,
+            unlimited: false,
+            last_success_at: 0,
+            last_attempt_at: 0,
+            query_config: String::new(),
+            query_request_id: String::new(),
+        }
+    }
+
+    #[test]
+    fn skips_missing_group_only_for_valid_named_group_reports() {
+        let mut free_rec = empty_usage_record();
+        free_rec.usage = Some(json!({
+            "windows": [
+                { "group": "Gemini", "window": "weekly", "remainingPercent": 100.0 }
+            ]
+        }));
+        assert!(account_missing_group_reason(&free_rec, "Claude/GPT", "Claude/GPT").is_some());
+        assert!(account_missing_group_reason(&free_rec, "Gemini", "Gemini").is_none());
+        assert!(account_missing_group_reason(&free_rec, DEFAULT_GROUP_ID, DEFAULT_GROUP_NAME).is_none());
+
+        // 最近一次查询失败时保留旧快照也不草率跳过缺组
+        let mut stale_rec = free_rec.clone();
+        stale_rec.error = Some("临时网络错误".into());
+        assert!(account_missing_group_reason(&stale_rec, "Claude/GPT", "Claude/GPT").is_none());
+    }
+
+    #[test]
+    fn identifies_unusable_accounts_from_usage_or_relogin_state() {
+        let normal = json!({ "id": "acc-1", "enabled": true });
+        let mut verify_rec = empty_usage_record();
+        verify_rec.error = Some("Antigravity 要求完成官方账号验证，请在官方页面处理后重试".into());
+        verify_rec.code = Some("usage_verification_required".into());
+        assert!(account_unusable_reason(&normal, &verify_rec)
+            .is_some_and(|msg| msg.contains("官方验证")));
+
+        let mut elig_rec = empty_usage_record();
+        elig_rec.error = Some("官方报告该账号不符合 Antigravity 使用资格".into());
+        elig_rec.code = Some("antigravity_eligibility".into());
+        assert!(account_unusable_reason(&normal, &elig_rec)
+            .is_some_and(|msg| msg.contains("使用资格")));
+
+        let relogin_acc = json!({ "id": "acc-2", "needsRelogin": true, "needsReloginReason": "授权已撤销" });
+        assert!(account_unusable_reason(&relogin_acc, &empty_usage_record())
+            .is_some_and(|msg| msg.contains("重新登录")));
+    }
+
+    #[test]
+    fn distinguishes_verified_countdown_from_unstarted_full_window() {
+        let now = 1_800_000_000_000_i64;
+        let before = empty_usage_record();
+
+        // 1. 刷新后仍满额且重置时间贴近整周（滑动未启动）-> NotYetActivated
+        let mut still_sliding = empty_usage_record();
+        still_sliding.last_success_at = now;
+        still_sliding.usage = Some(json!({
+            "windows": [
+                { "key": "secondary", "window": "weekly", "remainingPercent": 100.0, "windowSeconds": 604800.0, "resetsAt": now + 604_795_000 }
+            ]
+        }));
+        assert_eq!(
+            verify_warmup_activation(true, &before, &still_sliding, DEFAULT_GROUP_ID, &WarmupWindowTarget::Weekly),
+            WarmupVerification::NotYetActivated
+        );
+
+        // 2. 刷新后虽仍为 100%，但后端已标记 countdownActive: true -> Activated
+        let mut active_at_full = empty_usage_record();
+        active_at_full.last_success_at = now;
+        active_at_full.usage = Some(json!({
+            "windows": [
+                { "key": "secondary", "window": "weekly", "remainingPercent": 100.0, "windowSeconds": 604800.0, "resetsAt": now + 604_795_000, "countdownActive": true }
+            ]
+        }));
+        assert_eq!(
+            verify_warmup_activation(true, &before, &active_at_full, DEFAULT_GROUP_ID, &WarmupWindowTarget::Weekly),
+            WarmupVerification::Activated
+        );
+
+        // 3. 刷新失败 -> Unverified
+        assert_eq!(
+            verify_warmup_activation(false, &before, &active_at_full, DEFAULT_GROUP_ID, &WarmupWindowTarget::Weekly),
+            WarmupVerification::Unverified
+        );
+
+        // 4. 被并发刷新取消/顶替，queryStatus != success 或 last_success_at 未推进 -> Unverified
+        assert!(!refresh_reply_succeeded(&Ok(Ok(json!({ "queryStatus": "superseded" })))));
+        assert!(refresh_reply_succeeded(&Ok(Ok(json!({ "queryStatus": "success" })))));
+        let mut same_ts_before = empty_usage_record();
+        same_ts_before.last_success_at = now;
+        assert_eq!(
+            verify_warmup_activation(true, &same_ts_before, &still_sliding, DEFAULT_GROUP_ID, &WarmupWindowTarget::Weekly),
+            WarmupVerification::Unverified
+        );
+    }
 }

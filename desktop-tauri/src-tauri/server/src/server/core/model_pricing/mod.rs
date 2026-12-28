@@ -16,7 +16,10 @@ use crate::server::db::Db;
 use crate::server::errors::GatewayError;
 use crate::server::logging;
 
-pub use calc::{calc_request_cost_usd, resolve_tariff, ResolvedTariff};
+pub use calc::{
+    calc_request_cost_usd, resolve_cost_mode, resolve_credit_rate, resolve_tariff,
+    ResolvedCreditRate, ResolvedTariff,
+};
 pub use types::{
     ModelPrice, ModelPricingSettings, PriceTier, ProviderPricingRule, RateWindow, KEY_MODEL_PRICING,
 };
@@ -57,6 +60,8 @@ pub fn settings_view() -> Value {
         "modelPrices": current.model_prices,
         "modelSameAs": current.model_same_as,
         "providerPricing": current.provider_pricing,
+        "modelCreditRates": current.model_credit_rates,
+        "modelCostModes": current.model_cost_modes,
         "fx": fx_snap.to_json(now),
         "referenceModels": catalog::reference_model_suggestions().as_slice(),
     })
@@ -74,7 +79,9 @@ pub fn save_settings(next: ModelPricingSettings) -> Result<Value, GatewayError> 
             let is_default = normalized.currency == "usd"
                 && normalized.model_prices.is_empty()
                 && normalized.model_same_as.is_empty()
-                && normalized.provider_pricing.is_empty();
+                && normalized.provider_pricing.is_empty()
+                && normalized.model_credit_rates.is_empty()
+                && normalized.model_cost_modes.is_empty();
             *slot = if is_default { Value::Null } else { serialized };
             Ok(())
         },
@@ -92,7 +99,9 @@ pub fn model_manage_pricing_json(
     model_id: &str,
     now_ms: i64,
 ) -> Value {
-    match resolve_tariff(settings, provider_id, model_id) {
+    let cost_mode = resolve_cost_mode(settings, provider_id, model_id);
+    let credit = resolve_credit_rate(settings, provider_id, model_id);
+    let mut out = match resolve_tariff(settings, provider_id, model_id) {
         Some(resolved) => resolved.to_view_json(now_ms),
         None => {
             let rule = settings
@@ -118,5 +127,49 @@ pub fn model_manage_pricing_json(
                 "effective": null,
             })
         }
+    };
+    if let Some(map) = out.as_object_mut() {
+        map.insert("costMode".to_string(), json!(cost_mode));
+        map.insert("creditRate".to_string(), json!(credit.map(|c| c.rate)));
+        map.insert("creditSource".to_string(), json!(credit.map(|c| c.source)));
     }
+    out
 }
+
+fn round_usd_price(value: f64) -> f64 {
+    if !value.is_finite() || value <= 0.0 {
+        return 0.0;
+    }
+    (value * 1_000_000.0).round() / 1_000_000.0
+}
+
+/// 供 `/v1/models` 公开模型条目附带可选的 `pricing` 元数据（统一折算为 USD / 1M tokens）。
+/// 查不到定价时返回 `None`，保持老客户端兼容且不猜测价格。
+pub fn public_model_pricing_json(
+    settings: &ModelPricingSettings,
+    provider_id: &str,
+    model_id: &str,
+    now_ms: i64,
+    cny_per_usd: f64,
+) -> Option<Value> {
+    let resolved = resolve_tariff(settings, provider_id, model_id)?;
+    let active = resolved.effective_at(now_ms);
+    let divisor = if active.currency_code() == "cny" && cny_per_usd.is_finite() && cny_per_usd > 0.0 {
+        cny_per_usd
+    } else {
+        1.0
+    };
+    let mut map = serde_json::Map::new();
+    map.insert("input".to_string(), json!(round_usd_price(active.input / divisor)));
+    map.insert("output".to_string(), json!(round_usd_price(active.output / divisor)));
+    map.insert("cache_read".to_string(), json!(round_usd_price(active.cache_read / divisor)));
+    map.insert("cache_write".to_string(), json!(round_usd_price(active.cache_write / divisor)));
+    if active.cache_write_1h > 0.0 {
+        map.insert(
+            "cache_write_1h".to_string(),
+            json!(round_usd_price(active.cache_write_1h / divisor)),
+        );
+    }
+    Some(Value::Object(map))
+}
+

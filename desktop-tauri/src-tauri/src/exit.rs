@@ -242,6 +242,7 @@ fn request(app: &AppHandle, action: Action) -> Result<Ticket, String> {
 }
 
 pub(crate) fn request_quit(app: &AppHandle, code: i32) -> Result<Ticket, String> {
+    crate::window_state::capture_and_flush(app);
     if code == tauri::RESTART_EXIT_CODE {
         request_restart(app)
     } else {
@@ -250,6 +251,7 @@ pub(crate) fn request_quit(app: &AppHandle, code: i32) -> Result<Ticket, String>
 }
 
 pub(crate) fn request_restart(app: &AppHandle) -> Result<Ticket, String> {
+    crate::window_state::capture_and_flush(app);
     request(app, Action::Restart)
 }
 
@@ -297,9 +299,12 @@ pub(crate) fn on_exit_requested(app: &AppHandle, api: &tauri::ExitRequestApi, co
         early_exit(app);
         return;
     }
-    // 关闭到托盘开启，或正在执行「销毁并重建主窗口」时，最后一个窗口消失不应结束整个网关进程。
+    // 关闭到托盘开启、正在执行「销毁并重建主窗口」、或主窗口因 WebView2 熔断被临时收起待恢复时，
+    // 最后一个窗口消失不应结束整个网关进程。
     if code.is_none()
-        && (state.window.close_to_tray() || state.window.is_rebuilding())
+        && (state.window.close_to_tray()
+            || state.window.is_rebuilding()
+            || state.window.is_webview_circuit_broken())
         && !requested(&state)
     {
         return;
@@ -385,6 +390,8 @@ pub(crate) fn install_preflight(app: &AppHandle) -> Value {
 /// 经用户明确确认「强制退出」或「强制退出并安装」后调用：
 /// 先允许退出门放行并调用 Tauri exit，同时留 2 秒保底线程防止卡死事件循环导致旧进程残留。
 pub(crate) fn force_exit_now(app: &AppHandle, code: i32) {
+    crate::window_state::capture_and_flush(app);
+    crate::crash_marker::clear_session();
     let shared = coordinator(app);
     {
         let mut state = shared.lock();
@@ -398,6 +405,11 @@ pub(crate) fn force_exit_now(app: &AppHandle, code: i32) {
 }
 
 pub(crate) fn on_exit(app: &AppHandle) {
+    crate::window_state::flush_only(app);
+    // 能够走到 RunEvent::Exit 说明主事件循环正由系统或应用正常收尾
+    // （如 macOS Cmd+Q、程序坞「退出」、系统关机/注销等），并非崩溃、OOM 或被强杀；
+    // 无论是否经过前置退出门，都必须清理运行标记，避免下次启动误报异常退出（issue #893）。
+    crate::crash_marker::clear_session();
     if !allowed(&app.state::<AppState>()) {
         // Exit已不能阻止进程结束，不在这里派出清理后假装它有时间完成。
         eprintln!("[Exit] 程序在未取得安全退出确认时结束；未确认所有本地任务或远端资源已回收");

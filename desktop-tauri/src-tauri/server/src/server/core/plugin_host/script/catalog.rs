@@ -7,6 +7,7 @@ mod refresh;
 mod types;
 
 pub(super) fn wake(force: bool) { refresh::wake(force); }
+pub(super) fn wake_for_page_open() { refresh::wake_for_page_open(); }
 pub(super) fn ensure_loaded() { refresh::ensure_loaded(); }
 pub(crate) fn status() -> Value { cache::status() }
 pub(crate) async fn refresh_now(force: bool) -> Result<(usize, usize, Option<String>), String> {
@@ -26,6 +27,28 @@ pub(super) fn github_commit_for(repository: &str, reference: &str) -> Option<Str
         .and_then(|entry| entry.commit_sha.clone())
         .filter(|sha| sha.len() == 40 && sha.bytes().all(|byte| byte.is_ascii_hexdigit()))
         .map(|sha| sha.to_ascii_lowercase())
+}
+
+pub(super) fn magpie_version_for(name: &str) -> Option<String> {
+    cache::entries()
+        .iter()
+        .find(|entry| {
+            entry.name == name
+                && entry.source.starts_with("magpie:")
+                && !entry.version.is_empty()
+        })
+        .map(|entry| entry.version.clone())
+}
+
+pub(super) fn npm_version_for(name: &str) -> Option<String> {
+    cache::entries()
+        .iter()
+        .find(|entry| {
+            entry.name == name
+                && !entry.source.starts_with("github:")
+                && !entry.version.is_empty()
+        })
+        .map(|entry| entry.version.clone())
 }
 
 pub(super) fn recommendations() -> Value {
@@ -59,7 +82,7 @@ pub(super) fn ecosystem_counts(installed: &[Package]) -> (usize, usize, usize, u
                 return false;
             }
             match &pack.source {
-                Some(PackageSource::Local { .. }) => false,
+                Some(PackageSource::Local { .. } | PackageSource::Uploaded { .. }) => false,
                 Some(PackageSource::Github { repository, .. }) => entry
                     .repository
                     .as_ref()

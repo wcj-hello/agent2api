@@ -1,6 +1,7 @@
-//! 可独立安装的 OpenCode v1 / Magpie 提供商脚本，共用按需下载的 Bun 宿主。
+//! 可独立安装的 OpenCode（v1 / v2）/ Pi / Magpie 提供商脚本，共用按需下载的 Bun 宿主。
 
 mod bun;
+mod bun_config;
 mod catalog;
 mod distribution;
 mod dependencies;
@@ -18,6 +19,7 @@ mod protocol;
 pub(super) mod runtime;
 mod source;
 mod settings;
+pub use bun::{configure_runtime, snapshot as runtime_snapshot, test_candidate as test_runtime};
 pub use settings::configure;
 pub(super) mod storage;
 mod trace;
@@ -30,12 +32,16 @@ mod websocket;
 
 pub(crate) use login_ui::{decorate as decorate_login, remember as remember_login};
 pub(super) use websocket::{abort as abort_ws, open as open_ws, open_with_policy as open_ws_with_policy, read as read_ws, send as send_ws};
-pub use operations::{bind_alias, change, dismiss_error, install, operation, reconcile_after_restore};
+pub use operations::{
+    bind_alias, change, dismiss_error, install, install_archive, operation, preview_archive,
+    reconcile_after_restore,
+};
+pub use packages::MAX_PACKAGE_BYTES;
 pub(super) use protocol::{close as close_stream, open as open_stream, push as push_stream};
 pub(super) use runtime::{host, observe_concurrency, package_for_provider, registered_label};
 pub use runtime::{
-    badge_snapshot, concurrency_default, known_provider, provider_icons, provider_state, snapshot,
-    snapshot_installed, snapshot_store, start, store_counts,
+    badge_snapshot, concurrency_default, installed_provider, known_provider, provider_icons,
+    provider_state, snapshot, snapshot_installed, snapshot_store, start, store_counts,
 };
 pub use updates::check as check_updates;
 pub(crate) use updates::{refresh_outcomes as refresh_update_outcomes, snapshot as updates_snapshot};
@@ -45,12 +51,16 @@ pub fn refresh_catalog() -> serde_json::Value {
     catalog::wake(true);
     catalog::status()
 }
+pub(crate) fn refresh_catalog_on_page_open() {
+    catalog::wake_for_page_open();
+}
 pub(super) use trace::{
     find as capture_for_trace, note_upstream_request_id as note_upstream_request_id_for_trace,
     register as register_trace,
 };
 pub(super) use transport::{
-    clear as clear_transport, close as close_http, convert as convert_request, open, open_body_with_policy, open_frozen_once, open_pinned, open_pinned_body, RequestBody,
+    clear as clear_transport, close as close_http, convert as convert_request, open, open_body_with_policy, open_frozen_once, open_pinned,
+    open_tracked_body_with_policy, open_tracked_pinned_body, HttpOpenError, HttpOpenFailureStage, RequestBody,
     read as read_http, resolve_proxy, HttpDeadline, HttpHandle,
 };
 
@@ -81,6 +91,9 @@ fn script_files() -> &'static [(&'static str, &'static str)] {
         ("loader.mjs", include_str!("host/loader.mjs")),
         ("environment.mjs", include_str!("host/environment.mjs")),
         ("entries.mjs", include_str!("host/entries.mjs")),
+        ("opencode-v2.mjs", include_str!("host/opencode-v2.mjs")),
+        ("pi-protocol.mjs", include_str!("host/pi-protocol.mjs")),
+        ("pi-adapter.mjs", include_str!("host/pi-adapter.mjs")),
         ("identity.mjs", include_str!("host/identity.mjs")),
         ("catalog.mjs", include_str!("host/catalog.mjs")),
         ("model-records.mjs", include_str!("host/model-records.mjs")),
@@ -95,7 +108,8 @@ fn script_files() -> &'static [(&'static str, &'static str)] {
         ("login-prompts.mjs", include_str!("host/login-prompts.mjs")),
         ("login-network.mjs", include_str!("host/login-network.mjs")),
         ("models.mjs", include_str!("host/models.mjs")),
-        ("provider.mjs", include_str!("host/provider.mjs")),
+        ("images.mjs", include_str!("host/images.mjs")),
+    ("provider.mjs", include_str!("host/provider.mjs")),
         ("gemini.mjs", include_str!("host/gemini.mjs")),
         ("request.mjs", include_str!("host/request.mjs")),
         ("errors.mjs", include_str!("host/errors.mjs")),

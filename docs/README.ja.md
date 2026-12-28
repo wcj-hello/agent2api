@@ -25,8 +25,8 @@ Agent2API は **AI ルーティングゲートウェイと Agent クライアン
 - 🔌 **統一モデル API** — OpenAI Chat / Responses / Images、Anthropic Messages と統一モデル一覧。Raccoon、Loomy、ModelScope、WorkBuddy、豆包工作 が画像生成を提供し、Raccoon、Loomy、ModelScope、WorkBuddy は参照画像の編集にも対応。生成と編集は AI アシスタントのツールからも利用可能
 - 🧭 **AI ルーティング** — モデルマッピング、アカウント優先度、負荷分散、セッション固定、フェイルオーバー
 - 🤖 **Agent クライアント設定管理** — 複数の接続設定、既存設定のインポート、書き込みプレビュー、サービス切り替え
-- 🧩 **プラグイン拡張** — 追加プロバイダーは個別にインストール・更新し、地域と利用枠を分離します。基礎パッケージに CodeArts の会話・公式ログイン・管理付き更新・特典、CatPaw の会話・ツール継続・画像入力・許可制のローカルログイン連携、Doubao Work の会話・非同期応答・画像アップロードと生成・ログイン・ローカルインポート・チェックインとタスク報酬、MonkeyCode 中国版／国際版の独立した会話タスク・ツール橋渡し・ログイン・毎日チェックインを実装しました。MonkeyCode タスクとローカル認証情報の読み取りには明示的な許可が必要です。Kiro 管理付きログインと明示登録後の Cline Free 更新も利用できます。これらの実装は実アカウントでは未検証です。
-- 🧰 **Web ツール模擬機能** — プラグインが明示した智譜清言、DeepSeek Web、Tabbit モデルに共通ゲートウェイ層でツール定義・履歴・結果を変換します。既定で有効、無効化可能。Web のネイティブ機能ではなく、実アカウントでは未検証です。
+- 🧩 **プラグイン拡張** — 追加プロバイダー、定期タスク、利用量収集は独立したプラグインとして必要に応じてインストール・更新でき、地域と利用枠を分離します。ローカル認証情報の読み取りや自動化タスクなどの機密操作には明示的な許可が必要です
+- 🧰 **Web ツール模擬機能** — ゲートウェイ内蔵の共通アダプター層により、対応する Web モデルで標準プロトコル互換のツール呼び出しと結果返却を提供します。既定で有効で、必要に応じてオフにできます
 - 🛡️ **外向きプロキシ** — アカウントと更新タスクの出口をプロキシプールから選択
 - 🔑 **ゲートウェイのセキュリティ** — 権限別キー、パネルログインの人間確認、キー未設定時のモデルリクエスト拒否
 - 📊 **リクエストレポート** — リクエスト数、成功率、トークン使用量、キャッシュヒット率、365 日ヒートマップ
@@ -35,7 +35,7 @@ Agent2API は **AI ルーティングゲートウェイと Agent クライアン
 
 ## ❤️ スポンサー
 
-本プロジェクトを支援するスポンサーの北辰 API、IPWO、ProxyLane に感謝します。
+本プロジェクトを支援するスポンサーの北辰 API と IPWO に感謝します。
 
 <table>
 <tr>
@@ -45,10 +45,6 @@ Agent2API は **AI ルーティングゲートウェイと Agent クライアン
 <tr>
 <td width="180" align="center"><a href="https://www.ipwo.net/?code=LQW28BAYK"><img src="../desktop-tauri/ui/assets/sponsors/ipwo.png" alt="IPWO" width="140" /><br /><strong>IPWO 住宅用 IP</strong></a></td>
 <td><strong>動的・静的・無制限の住宅用プロキシを用途に合わせて選択。</strong><br />IPWO は複数地域の住宅用 IP を提供し、国・都市単位の指定と HTTP(S) / SOCKS5 に対応しています。取得したプロキシアドレスを Agent2API の「ネットワークプロキシ」に追加すると、アカウントやサービスの通信経路に利用できます。<br /><br /><a href="https://www.ipwo.net/?code=LQW28BAYK"><strong>プランを見る / 住宅用 IP を取得 ↗</strong></a></td>
-</tr>
-<tr>
-<td width="180" align="center"><a href="https://proxylane.dev/zh-cn/isp-proxies?utm_source=agent2api&utm_medium=partnership&utm_campaign=agent2api_202610&utm_content=github_readme"><picture><source media="(prefers-color-scheme: dark)" srcset="../assets/proxylane-logo-for-dark-bg.png" /><img src="../assets/proxylane-logo-for-light-bg.png" alt="ProxyLane" width="140" /></picture><br /><strong>ProxyLane 静的住宅用 IP</strong></a></td>
-<td><strong>AI アカウント専用のネイティブ静的住宅用 ISP プロキシ。</strong><br />実在の家庭向けブロードバンド事業者の IP を採用し、Scamalytics の不正スコアが低く、1 IP ごとに専有・通信量無制限で $3.90 から利用できます。Agent2API の「ネットワークプロキシ」ページでアカウントごとに出口を 1 つ割り当ててください。初回購入はコード <code>AGENT2API25</code> で 25% オフ。<br /><br /><a href="https://proxylane.dev/zh-cn/isp-proxies?utm_source=agent2api&utm_medium=partnership&utm_campaign=agent2api_202610&utm_content=github_readme"><strong>プランを見る / 静的住宅用 IP を取得 ↗</strong></a></td>
 </tr>
 </table>
 

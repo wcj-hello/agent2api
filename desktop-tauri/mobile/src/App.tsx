@@ -28,6 +28,7 @@ import { PricingSheet } from './views/PricingSheet'
 import { UsageScheduleSheet } from './views/UsageScheduleSheet'
 import { SettingsView } from './views/SettingsView'
 import { MobileClaimVerificationNotice } from './views/MobileClaimVerificationNotice'
+import { MobileTaskCaptchaNotice } from './views/MobileTaskCaptchaNotice'
 
 function ActiveSheetHost() {
   const { sheet } = useStore()
@@ -42,7 +43,13 @@ function ActiveSheetHost() {
     case 'add-account':
       return <AddAccountSheet defaultProvider={sheet.defaultProvider} onClose={close} />
     case 'account-detail':
-      return <AccountDetailSheet account={sheet.account} onClose={close} />
+      return (
+        <AccountDetailSheet
+          account={sheet.account}
+          initialQuotaTab={sheet.initialQuotaTab}
+          onClose={close}
+        />
+      )
     case 'model-test':
       return <ModelTestSheet model={sheet.model} onClose={close} />
     case 'model-mappings':
@@ -154,6 +161,7 @@ export function App() {
       {tab === 'settings' ? <SettingsView /> : null}
       <ConnectionBanner />
       <MobileClaimVerificationNotice />
+      <MobileTaskCaptchaNotice />
       <NavigationDock />
       <ActiveSheetHost />
       <ToastHost />

@@ -267,6 +267,15 @@ export type RequestPage = {
   running?: number
 }
 
+export type RequestFilterOptions = {
+  models?: string[]
+  providers?: Array<{ id?: string; label?: string }>
+}
+
+export function fetchRequestFilters(signal?: AbortSignal): Promise<RequestFilterOptions> {
+  return apiCall<RequestFilterOptions>('/api/stats/requests/filters', { signal })
+}
+
 export function fetchRequests(
   params: {
     offset?: number
@@ -274,17 +283,21 @@ export function fetchRequests(
     status?: 'ok' | 'error' | 'running'
     model?: string
     provider?: string
+    start?: number
+    end?: number
   },
   signal?: AbortSignal,
 ): Promise<RequestPage> {
   const query = new URLSearchParams()
-  query.set('limit', String(params.limit || 40))
+  query.set('limit', String(params.limit || 50))
   query.set('view', 'list')
   query.set('summary', '0')
   if (params.offset) query.set('offset', String(params.offset))
   if (params.status) query.set('status', params.status)
   if (params.model) query.set('model', params.model)
   if (params.provider) query.set('provider', params.provider)
+  if (params.start) query.set('start', String(params.start))
+  if (params.end) query.set('end', String(params.end))
   return apiCall<RequestPage>(`/api/stats/requests?${query.toString()}`, { signal })
 }
 
@@ -359,10 +372,11 @@ export type ForwardingBundle = {
   developerRoleCompat: boolean
   reasoningCollapse: boolean
   corsEnabled: boolean
+  quotaApiEnabled: boolean
 }
 
 export async function fetchForwardingBundle(signal?: AbortSignal): Promise<ForwardingBundle> {
-  const [ac, retry, timeouts, san, priv, ka, dev, rc, cors] = await Promise.all([
+  const [ac, retry, timeouts, san, priv, ka, dev, rc, cors, quotaApi] = await Promise.all([
     apiCall<{ autoContinue?: boolean; autoContinueMaxRounds?: number }>('/api/auto-continue', {
       signal,
     }).catch(() => ({})),
@@ -393,6 +407,7 @@ export async function fetchForwardingBundle(signal?: AbortSignal): Promise<Forwa
       () => ({}),
     ),
     apiCall<{ corsEnabled?: boolean }>('/api/cors', { signal }).catch(() => ({})),
+    apiCall<{ quotaApiEnabled?: boolean }>('/api/quota', { signal }).catch(() => ({})),
   ])
   return {
     autoContinue: ac,
@@ -410,6 +425,7 @@ export async function fetchForwardingBundle(signal?: AbortSignal): Promise<Forwa
       (rc as { thirdPartyReasoningCollapse?: boolean }).thirdPartyReasoningCollapse,
     ),
     corsEnabled: Boolean((cors as { corsEnabled?: boolean }).corsEnabled),
+    quotaApiEnabled: Boolean((quotaApi as { quotaApiEnabled?: boolean }).quotaApiEnabled),
   }
 }
 
@@ -438,7 +454,7 @@ export function saveTimeoutSettings(patch: {
 }
 
 export function saveCompatSwitch(
-  kind: 'sanitize' | 'privacy' | 'keepalive-strip' | 'developer-role-compat' | 'reasoning-collapse' | 'cors',
+  kind: 'sanitize' | 'privacy' | 'keepalive-strip' | 'developer-role-compat' | 'reasoning-collapse' | 'cors' | 'quota-api',
   enabled: boolean,
 ): Promise<unknown> {
   const map: Record<typeof kind, { path: string; body: Record<string, boolean> }> = {
@@ -454,6 +470,7 @@ export function saveCompatSwitch(
       body: { thirdPartyReasoningCollapse: enabled },
     },
     cors: { path: '/api/cors', body: { corsEnabled: enabled } },
+    'quota-api': { path: '/api/quota', body: { quotaApiEnabled: enabled } },
   }
   const target = map[kind]
   return apiCall(target.path, { method: 'PUT', body: target.body })

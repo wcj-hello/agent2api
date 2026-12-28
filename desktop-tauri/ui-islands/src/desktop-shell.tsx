@@ -1,11 +1,14 @@
 import * as React from 'react'
 import { flushSync } from 'react-dom'
 import { createRoot } from 'react-dom/client'
-import { AppFrame, Badge, BadgeDot, Button, Empty, NavList, NavItem, PageHeader, SegmentedControl, Sheet, SheetClose, SheetContent, Sidebar, SidebarContent, SidebarFooter, SidebarGroupLabel, SidebarHeader, Toaster, toastManager, useMediaQuery } from '@ui'
+import { AppFrame, Badge, BadgeDot, Button, Empty, NavList, NavItem, PageHeader, Sheet, SheetClose, SheetContent, Sidebar, SidebarContent, SidebarFooter, SidebarGroupLabel, SidebarHeader, Toaster, Tooltip, TooltipContent, TooltipProvider, TooltipTrigger, toastManager, useMediaQuery } from '@ui'
 import { t } from './i18n'
 import { useDesktopBranding } from './branding'
 import { BrandLogo } from '../../ui-shared/brand-logo'
 import { CheckinVerificationNotice } from './islands/checkin-verification-notice'
+import { DeepLinkImportDialog } from './islands/deep-link-import-dialog'
+import { TaskCaptchaNotice } from './islands/task-captcha-notice'
+import { TopbarModelTestCapsule } from './islands/topbar-model-test-capsule'
 import { ConnectionBanner } from './connection-banner'
 import { setConnectionRecoveredHandler } from './connection-status'
 import { RemoteCompatBanner, RemoteCompatBlockDialog } from './remote-compat-notice'
@@ -24,18 +27,75 @@ type ShellApi = {
   closeNavigation(): void
   toast(message: string, kind?: string): void
 }
+type SidebarLayoutApi = {
+  readLayout(): unknown
+  renderGroups(layout: unknown): Group[]
+  groupLabel(label: string): string
+  isVisible?(layout: unknown, key: string): boolean
+  firstVisibleKey?(layout: unknown): string | null
+  menuOf?(key: string): { label?: string } | undefined
+}
 type HostWindow = {
-  wbApp?: { showPage(page: string): void; applyTheme(mode: string): void; renderTopbarStatus(): void; syncNavBadges(): void; readonly currentPage?: string }
+  wbApp?: { showPage(page: string, options?: { persist?: boolean; checkUpdate?: boolean }): void; applyTheme(mode: string): void; renderTopbarStatus(): void; syncNavBadges(): void; readonly currentPage?: string }
   wbIcons?: { icon(name: string, size?: number): string }
-  wbSidebarLayout?: { readLayout(): unknown; renderGroups(layout: unknown): Group[]; groupLabel(label: string): string }
+  wbSidebarLayout?: SidebarLayoutApi
   wbShell?: ShellApi
 }
 
+const PAGE_STORAGE_KEY = 'workbuddy-desktop-page'
+const DEFAULT_PAGE = 'overview'
+const FALLBACK_PAGE_LABELS: Record<string, string> = {
+  assistant: t('对话'),
+  overview: t('报表'),
+  accounts: t('账号'),
+  checkin: t('签到中心'),
+  routing: t('路由'),
+  gateway: t('模型管理'),
+  agent: t('Agent 配置'),
+  tools: t('MCP & Skills'),
+  proxies: t('网络代理'),
+  keys: t('网关 Key'),
+  docs: t('文档'),
+  logs: t('日志'),
+  scheduled: t('定时任务'),
+  tasks: t('自动维护'),
+  requests: t('请求日志'),
+  plugins: t('插件'),
+  settings: t('设置'),
+}
+
 const host = () => window as unknown as HostWindow
+
+/**
+ * 与 app.js::restoredPage 保持一致的初始页解析：避免首屏外壳硬编码落在「报表」
+ * 而业务按 localStorage 去挂载另一个隐藏页面，导致首屏或刷新停在纯黑空容器。
+ */
+export function resolveInitialPage(): string {
+  const live = host().wbApp?.currentPage
+  if (live && live in FALLBACK_PAGE_LABELS) return live
+  let saved = DEFAULT_PAGE
+  try {
+    saved = localStorage.getItem(PAGE_STORAGE_KEY) || DEFAULT_PAGE
+  } catch {
+    saved = DEFAULT_PAGE
+  }
+  const sidebar = host().wbSidebarLayout
+  const layout = sidebar?.readLayout?.()
+  let resolved = saved
+  if (layout && sidebar?.isVisible && !sidebar.isVisible(layout, saved)) {
+    resolved = sidebar.firstVisibleKey?.(layout) || DEFAULT_PAGE
+  }
+  return resolved in FALLBACK_PAGE_LABELS ? resolved : DEFAULT_PAGE
+}
+
+function initialLabelFor(key: string): string {
+  const menuLabel = host().wbSidebarLayout?.menuOf?.(key)?.label
+  return menuLabel || FALLBACK_PAGE_LABELS[key] || t('报表')
+}
+
 let groups: Group[] = []
-let page = 'overview'
-let label = t('报表')
-let mode = localStorage.getItem('workbuddy-desktop-theme') || 'system'
+let page = resolveInitialPage()
+let label = initialLabelFor(page)
 let status: Status[] = []
 let title = ''
 const listeners = new Set<() => void>()
@@ -46,31 +106,50 @@ function Icon({ name, size = 17 }: { name: string; size?: number }) {
   return <span className='ico shrink-0' aria-hidden='true' dangerouslySetInnerHTML={{ __html: host().wbIcons?.icon(name, size) || host().wbIcons?.icon('plugins', size) || '' }} />
 }
 
-function Navigation() {
+const SIDEBAR_COLLAPSED_KEY = 'workbuddy-sidebar-collapsed'
+
+function readSidebarCollapsed(): boolean {
+  try { return localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === '1' } catch { return false }
+}
+
+function writeSidebarCollapsed(next: boolean) {
+  try { localStorage.setItem(SIDEBAR_COLLAPSED_KEY, next ? '1' : '0') } catch { /* 忽略存储禁用 */ }
+}
+
+function SidebarToggleIcon({ collapsed }: { collapsed: boolean }) {
+  return <svg width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='currentColor' strokeWidth='1.9' strokeLinecap='round' strokeLinejoin='round' aria-hidden='true'>
+    <rect x='3' y='4' width='18' height='16' rx='2.5' />
+    <path d='M9 4v16' />
+    {collapsed ? <path d='m13.5 9.5 2.5 2.5-2.5 2.5' /> : <path d='m15.5 9.5-2.5 2.5 2.5 2.5' />}
+  </svg>
+}
+
+function Navigation({ collapsed }: { collapsed: boolean }) {
   React.useSyncExternalStore(listener => { listeners.add(listener); return () => listeners.delete(listener) }, () => revision)
   return <>
     {groups.length ? groups.map((group, index) => <React.Fragment key={`${group.label}-${index}`}>
-      <SidebarGroupLabel className='nav-group-label'>{host().wbSidebarLayout?.groupLabel(group.label) || group.label}</SidebarGroupLabel>
+      {collapsed
+        ? (index > 0 ? <div className='nav-group-divider' aria-hidden='true' /> : null)
+        : <SidebarGroupLabel className='nav-group-label'>{host().wbSidebarLayout?.groupLabel(group.label) || group.label}</SidebarGroupLabel>}
       {group.items.map(menu => {
         const badgeId = menu.key === 'requests' ? 'nav-count-requests'
           : menu.key === 'logs' ? 'nav-count-logs'
           : menu.key === 'plugins' ? 'nav-count-plugins'
           : menu.key === 'settings' ? 'nav-count-update' : ''
-        return <NavItem key={menu.key} className={`nav-item ${page === menu.key ? 'active' : ''}`} active={page === menu.key}
+        const text = t(menu.label)
+        const navNode = <NavItem key={menu.key} className={`nav-item ${page === menu.key ? 'active' : ''}`} active={page === menu.key}
           data-page={menu.key} data-icon={menu.icon} icon={<Icon name={menu.icon} />}
           trailing={badgeId ? <Badge id={badgeId} variant='destructive' shape='tag' className='count min-w-5 px-1.5 py-0 text-[10.5px]' style={{ display: 'none' }}>{menu.key === 'settings' ? t('新') : '0'}</Badge> : undefined}>
-          <span className='label'>{t(menu.label)}</span>
+          <span className='label'>{text}</span>
         </NavItem>
+        if (!collapsed) return navNode
+        return <Tooltip key={menu.key}>
+          <TooltipTrigger render={<div className='w-full'>{navNode}</div>} />
+          <TooltipContent side='right' variant='plain' className='py-1.5'>{text}</TooltipContent>
+        </Tooltip>
       })}
     </React.Fragment>) : <Empty className='nav-empty px-2 py-3 text-[11px]'>{t('侧边栏没有显示任何菜单。到「设置 → 显示 → 侧边栏菜单」里打开需要的项。')}</Empty>}
   </>
-}
-
-function ThemeControl() {
-  React.useSyncExternalStore(listener => { listeners.add(listener); return () => listeners.delete(listener) }, () => revision)
-  return <SegmentedControl className='w-full' value={mode} aria-label={t('显示模式')} options={[
-    { value: 'system', label: t('跟随系统') }, { value: 'light', label: t('浅色') }, { value: 'dark', label: t('深色') },
-  ]} onValueChange={value => host().wbApp?.applyTheme(value)} />
 }
 
 function TopbarStatus() {
@@ -87,33 +166,56 @@ function Frame() {
   const onboarding = useOnboarding()
   const wizardOpen = onboarding.stage === 'wizard'
   const [open, setOpen] = React.useState(false)
+  const [collapsed, setCollapsed] = React.useState(readSidebarCollapsed)
   const narrow = useMediaQuery('(max-width: 767px)')
+  const isCollapsed = !narrow && collapsed
+  const toggleCollapsed = React.useCallback(() => {
+    setCollapsed(prev => {
+      const next = !prev
+      writeSidebarCollapsed(next)
+      return next
+    })
+  }, [])
   React.useEffect(() => {
     if (!narrow) setOpen(false)
     window.dispatchEvent(new Event('wb:shell-layout'))
     host().wbApp?.syncNavBadges()
   }, [narrow])
   React.useEffect(() => {
+    host().wbApp?.syncNavBadges()
+  }, [isCollapsed])
+  React.useEffect(() => {
     const close = () => setOpen(false)
     window.addEventListener('wb:navigation-close', close)
     return () => window.removeEventListener('wb:navigation-close', close)
   }, [])
+  const brandInner = <>
+    <div className='brand-logo'><BrandLogo branding={branding} size={32} /></div>
+    <div className='brand-text min-w-0'><h1 className='truncate' title={branding.displayName}>{branding.displayName}</h1></div>
+  </>
   const sidebar = <Sidebar className='sidebar'>
     <SidebarHeader className='brand'>
-      <div className='brand-logo'><BrandLogo branding={branding} size={32} /></div>
-      <div className='brand-text min-w-0'><h1 className='truncate' title={branding.displayName}>{branding.displayName}</h1></div>
+      {narrow ? brandInner : <Tooltip>
+        <TooltipTrigger render={
+          <button type='button' className='brand-toggle' onClick={toggleCollapsed} aria-label={isCollapsed ? t('展开侧边栏') : t('收起侧边栏')}>
+            {brandInner}
+          </button>
+        } />
+        <TooltipContent side='right' variant='plain' className='py-1.5'>
+          {isCollapsed ? t('点击展开侧边栏') : t('点击收起侧边栏')}
+        </TooltipContent>
+      </Tooltip>}
     </SidebarHeader>
-    <NavList render={<SidebarContent />} className='nav' id='nav' aria-label={t('主导航')} onClick={event => {
+    <NavList key={isCollapsed ? 'collapsed' : 'expanded'} render={<SidebarContent />} className='nav' id='nav' aria-label={t('主导航')} onClick={event => {
       const item = (event.target as Element).closest<HTMLElement>('.nav-item[data-page]')
       if (item?.dataset.page) host().wbApp?.showPage(item.dataset.page)
-    }}><Navigation /></NavList>
+    }}><Navigation collapsed={isCollapsed} /></NavList>
     <SidebarFooter className='sidebar-foot'>
       <div className='sidebar-status' id='sidebar-status' title={t('本地网关监听状态')} />
-      <div id='theme-switch'><ThemeControl /></div>
     </SidebarFooter>
   </Sidebar>
-  return <>
-    <AppFrame className='shell' data-navigation-open={open ? 'true' : undefined} aria-hidden={wizardOpen || undefined}>
+  return <TooltipProvider delay={180}>
+    <AppFrame className='shell' data-navigation-open={open ? 'true' : undefined} data-sidebar-collapsed={isCollapsed ? 'true' : undefined} aria-hidden={wizardOpen || undefined}>
       {narrow ? <Sheet open={open} onOpenChange={setOpen}>
         <SheetContent side='left' keepMounted showHandle={false} showCloseButton={false}
           aria-label={t('主导航')} className='w-[min(280px,86vw)] rounded-none border-0 p-0'>
@@ -124,8 +226,19 @@ function Frame() {
       <main className='main'>
         <PageHeader className='topbar'>
           <Button variant='ghost' size='icon' className='mobile-menu-btn' aria-label={t('切换菜单')} onClick={() => setOpen(!open)}>☰</Button>
+          {!narrow ? <Tooltip>
+            <TooltipTrigger render={
+              <Button variant='ghost' size='icon' className='sidebar-collapse-btn' aria-label={isCollapsed ? t('展开侧边栏') : t('收起侧边栏')} onClick={toggleCollapsed}>
+                <SidebarToggleIcon collapsed={isCollapsed} />
+              </Button>
+            } />
+            <TooltipContent side='bottom' variant='plain' className='py-1.5'>
+              {isCollapsed ? t('展开侧边栏') : t('收起侧边栏')}
+            </TooltipContent>
+          </Tooltip> : null}
           <div className='crumb min-w-0'><span className='max-w-[200px] truncate' title={branding.displayName}>{branding.displayName}</span><span className='sep'>/</span><span className='cur' id='crumb-page'>{label}</span></div>
           <div className='spacer' />
+          <TopbarModelTestCapsule />
           <div className='topbar-actions' id='topbar-status' title={title}><TopbarStatus /></div>
           <div id='page-refresh-actions' />
         </PageHeader>
@@ -139,10 +252,12 @@ function Frame() {
       <ConnectionBanner />
       <RemoteCompatBlockDialog />
       <CheckinVerificationNotice />
+      <TaskCaptchaNotice />
+      <DeepLinkImportDialog />
     </AppFrame>
     <OnboardingWizard />
     <OnboardingTour />
-  </>
+  </TooltipProvider>
 }
 
 function install() {
@@ -151,13 +266,18 @@ function install() {
   setConnectionRecoveredHandler((message) => {
     toastManager.add({ id: 'desktop-connection-recovered', title: message, type: 'success', timeout: 3000 })
   })
+  const livePage = host().wbApp?.currentPage
+  if (livePage && livePage in FALLBACK_PAGE_LABELS) {
+    page = livePage
+    label = initialLabelFor(livePage)
+  }
   const layout = host().wbSidebarLayout
   if (layout) groups = layout.renderGroups(layout.readLayout())
   host().wbShell = {
     sidebar(next) { groups = next; flushSync(publish) },
     page(next, text) { page = next; label = text; publish() },
     status(next, text = '') { status = next; title = text; publish() },
-    theme(next) { mode = next; publish() },
+    theme() { /* 主题切换已统一归入「设置 → 显示」，保留接口兼容外部调用 */ },
     closeNavigation() { window.dispatchEvent(new Event('wb:navigation-close')) },
     toast(message, kind = 'ok') { toastManager.add({ id: 'desktop-feedback', title: message, type: kind === 'err' ? 'error' : kind === 'warn' ? 'warning' : 'success', timeout: 3500 }) },
   }

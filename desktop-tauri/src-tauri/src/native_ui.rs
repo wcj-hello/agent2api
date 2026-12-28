@@ -47,6 +47,7 @@ pub(crate) enum TextKey {
     TrayResetUi,
     TrayCheckUpdate,
     TrayQuit,
+    TrayTooltipCircuitBroken,
     #[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
     CompatibilityRestart,
     #[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
@@ -55,10 +56,18 @@ pub(crate) enum TextKey {
     CompatibilityRestartFailed,
     WindowRebuildFailedTitle,
     WindowRebuildFailedMessage,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    WebviewCircuitBrokenTitle,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    WebviewCircuitBrokenMessage,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    Later,
     StartupFailureTitle,
     StartupFailureMessage,
     DuplicateInstanceTitle,
     DuplicateInstanceMessage,
+    UncleanExitTitle,
+    UncleanExitMessage,
     ExitFailureTitle,
     ExitCleanupFailed,
     ExitActionFailed,
@@ -87,20 +96,26 @@ pub(crate) enum TextKey {
 
 impl TextKey {
     #[cfg(test)]
-    const ALL: [Self; 37] = [
+    const ALL: [Self; 43] = [
         Self::TrayShowMain,
         Self::TrayResetUi,
         Self::TrayCheckUpdate,
         Self::TrayQuit,
+        Self::TrayTooltipCircuitBroken,
         Self::CompatibilityRestart,
         Self::CompatibilityRestartMessage,
         Self::CompatibilityRestartFailed,
         Self::WindowRebuildFailedTitle,
         Self::WindowRebuildFailedMessage,
+        Self::WebviewCircuitBrokenTitle,
+        Self::WebviewCircuitBrokenMessage,
+        Self::Later,
         Self::StartupFailureTitle,
         Self::StartupFailureMessage,
         Self::DuplicateInstanceTitle,
         Self::DuplicateInstanceMessage,
+        Self::UncleanExitTitle,
+        Self::UncleanExitMessage,
         Self::ExitFailureTitle,
         Self::ExitCleanupFailed,
         Self::ExitActionFailed,
@@ -198,6 +213,14 @@ pub(crate) fn text_for(locale: Locale, key: TextKey) -> &'static str {
             "Verificar atualizações",
         ],
         TextKey::TrayQuit => ["退出", "結束", "Quit", "終了", "종료", "Sair"],
+        TextKey::TrayTooltipCircuitBroken => [
+            "{title}（界面异常待重置，网关运行中）",
+            "{title}（介面異常待重設，閘道執行中）",
+            "{title} (UI recovery pending, gateway running)",
+            "{title}（画面リセット待ち・ゲートウェイ稼働中）",
+            "{title} (화면 재설정 대기 중, 게이트웨이 실행 중)",
+            "{title} (Interface aguardando redefinição, gateway ativo)",
+        ],
         TextKey::CompatibilityRestart => [
             "以兼容模式重启",
             "以相容模式重新啟動",
@@ -238,6 +261,30 @@ pub(crate) fn text_for(locale: Locale, key: TextKey) -> &'static str {
             "화면 재설정에 실패했습니다: {error}\n\n백그라운드 게이트웨이는 계속 정상 작동 중입니다. 잠시 후 트레이에서 「화면 재설정」을 다시 시도하거나 「호환 모드로 다시 시작」을 선택해 주세요. 계속 실패하면 시스템의 WebView2 런타임을 확인하거나 복구하세요.",
             "Falha ao redefinir a interface: {error}\n\nO gateway em segundo plano continua funcionando normalmente. Tente clicar em \"Redefinir interface\" na bandeja novamente mais tarde ou escolha \"Reiniciar em modo de compatibilidade\". Se o erro persistir, verifique ou repare o WebView2 Runtime do sistema.",
         ],
+        TextKey::WebviewCircuitBrokenTitle => [
+            "界面渲染内核连续异常",
+            "介面算繪核心連續異常",
+            "Interface Renderer Repeatedly Crashed",
+            "画面レンダリングで連続エラーが発生しました",
+            "화면 렌더링 엔진에서 반복 오류가 발생했습니다",
+            "Falhas repetidas no renderizador da interface",
+        ],
+        TextKey::WebviewCircuitBrokenMessage => [
+            "检测到 WebView2 渲染进程短时间内多次异常退出，已暂停自动恢复并暂时收起失效窗口，以避免黑屏循环。\n\n后台本地网关仍在正常运行，接口转发未受影响。\n\n你可以点击「重置界面」清理图形缓存并立即重新打开窗口（不中断网关），或选择「以兼容模式重启」关闭硬件加速以解决显卡驱动或游戏覆盖层冲突（重启期间网关会短暂中断）。",
+            "偵測到 WebView2 算繪行程短時間內多次異常結束，已暫停自動恢復並暫時收起失效視窗，以避免黑畫面循環。\n\n背景本機閘道仍在正常執行，介面轉發未受影響。\n\n你可以點擊「重設介面」清理圖形快取並立即重新開啟視窗（不中斷閘道），或選擇「以相容模式重新啟動」關閉硬體加速以解決顯示卡驅動或遊戲覆蓋層衝突（重新啟動期間閘道會短暫中斷）。",
+            "The WebView2 renderer exited unexpectedly multiple times in a short period. Automatic recovery has been paused and the unresponsive window has been closed to prevent a black-screen loop.\n\nThe local gateway is still running normally in the background without interrupting requests.\n\nChoose \"Reset Interface\" to clear the GPU cache and reopen the window without interrupting the gateway, or choose \"Restart in Compatibility Mode\" to disable hardware acceleration for GPU driver or overlay conflicts (briefly interrupts the gateway during restart).",
+            "WebView2 レンダリングプロセスが短時間に複数回異常終了したため、黒画面ループを防ぐ目的で自動復旧を一時停止し、無効なウィンドウを閉じました。\n\nバックグラウンドのローカルゲートウェイは正常に稼働しており、リクエスト転送は中断していません。\n\n「画面をリセット」を選ぶと GPU キャッシュを削除してゲートウェイを止めずにウィンドウを再表示します。GPU ドライバーやオーバーレイとの競合が続く場合は「互換モードで再起動」でハードウェアアクセラレーションを無効にしてください（再起動中はゲートウェイが一時中断します）。",
+            "WebView2 렌더링 프로세스가 짧은 시간 안에 여러 번 비정상 종료되어 검은 화면 반복을 막기 위해 자동 복구를 일시 중지하고 응답 없는 창을 닫았습니다.\n\n백그라운드 로컬 게이트웨이는 계속 정상 작동 중이며 API 전달은 중단되지 않았습니다.\n\n「화면 재설정」을 선택하면 GPU 캐시를 정리한 뒤 게이트웨이 중단 없이 창을 다시 엽니다. 그래픽 드라이버나 오버레이 충돌이 계속되면 「호환 모드로 다시 시작」으로 하드웨어 가속을 끄세요(다시 시작하는 동안 게이트웨이가 잠시 중단됩니다).",
+            "O processo de renderização do WebView2 encerrou inesperadamente várias vezes em pouco tempo. A recuperação automática foi pausada e a janela sem resposta foi fechada para evitar um loop de tela preta.\n\nO gateway local continua funcionando normalmente em segundo plano, sem interromper as requisições.\n\nEscolha \"Redefinir interface\" para limpar o cache de GPU e reabrir a janela sem interromper o gateway, ou escolha \"Reiniciar em modo de compatibilidade\" para desativar a aceleração de hardware em caso de conflito com driver de vídeo ou overlay (o gateway será interrompido brevemente durante a reinicialização).",
+        ],
+        TextKey::Later => [
+            "稍后处理",
+            "稍後處理",
+            "Later",
+            "後で対処",
+            "나중에 처리",
+            "Depois",
+        ],
         TextKey::StartupFailureTitle => [
             "Agent2API 无法启动",
             "Agent2API 無法啟動",
@@ -269,6 +316,22 @@ pub(crate) fn text_for(locale: Locale, key: TextKey) -> &'static str {
             "Agent2API は別のサインイン セッション（別のリモート デスクトップ接続など）で既に実行されており、同時に実行できるのは 1 つだけです。このセッションでは再度起動しません。実行中のゲートウェイには影響しません。",
             "Agent2API가 다른 로그인 세션(예: 다른 원격 데스크톱 연결)에서 이미 실행 중이며 한 번에 하나만 실행할 수 있습니다. 이 세션에서는 다시 시작하지 않습니다. 실행 중인 게이트웨이에는 영향이 없습니다.",
             "O Agent2API já está em execução em outra sessão de logon (por exemplo, outra conexão de Área de Trabalho Remota), e apenas uma instância pode ser executada por vez. Ele não foi iniciado novamente nesta sessão; o gateway em execução não é afetado.",
+        ],
+        TextKey::UncleanExitTitle => [
+            "检测到上次异常退出",
+            "偵測到上次異常結束",
+            "Previous Unclean Exit Detected",
+            "前回の異常終了を検出しました",
+            "이전 비정상 종료가 감지됨",
+            "Saída anormal anterior detectada",
+        ],
+        TextKey::UncleanExitMessage => [
+            "检测到 Agent2API 上次未能正常退出（可能是内存不足、程序崩溃或被系统强制结束）。\n\n本次已重新启动，运行日志位于：{path}",
+            "偵測到 Agent2API 上次未能正常結束（可能是記憶體不足、程式當機或被系統強制結束）。\n\n本次已重新啟動，執行日誌位於：{path}",
+            "Agent2API did not exit cleanly on the previous run (this may have been caused by low memory, a crash, or forced termination).\n\nThe app has restarted normally. Runtime logs are located at: {path}",
+            "前回の実行時に Agent2API が正常に終了しませんでした（メモリ不足、クラッシュ、または強制終了の可能性があります）。\n\n今回は正常に再起動しました。実行ログの場所：{path}",
+            "이전 실행에서 Agent2API가 정상적으로 종료되지 않았습니다(메모리 부족, 충돌 또는 강제 종료 때문일 수 있습니다).\n\n이번에는 정상적으로 다시 시작되었습니다. 실행 로그 위치: {path}",
+            "O Agent2API não foi encerrado corretamente na execução anterior (isso pode ter ocorrido por falta de memória, falha inesperada ou encerramento forçado).\n\nO aplicativo foi reiniciado normalmente. Os logs de execução ficam em: {path}",
         ],
         TextKey::ExitFailureTitle => [
             "Agent2API 未完成退出操作",
@@ -461,6 +524,14 @@ fn window_rebuild_failed_message_for(locale: Locale, error: &str) -> String {
     text_for(locale, TextKey::WindowRebuildFailedMessage).replace("{error}", error)
 }
 
+pub(crate) fn tray_tooltip_circuit_broken(title: &str) -> String {
+    tray_tooltip_circuit_broken_for(current(), title)
+}
+
+fn tray_tooltip_circuit_broken_for(locale: Locale, title: &str) -> String {
+    text_for(locale, TextKey::TrayTooltipCircuitBroken).replace("{title}", title)
+}
+
 /// 前端在词典初始化后以及每次切换语言时调用，立即刷新已经创建的托盘菜单。
 /// 未创建托盘时仅更新进程状态；轻量模式重建窗口不会重置此状态。
 #[tauri::command]
@@ -561,6 +632,7 @@ mod tests {
             }
             assert!(text_for(locale, TextKey::StartupFailureMessage).contains("{error}"));
             assert!(text_for(locale, TextKey::WindowRebuildFailedMessage).contains("{error}"));
+            assert!(text_for(locale, TextKey::TrayTooltipCircuitBroken).contains("{title}"));
         }
     }
 

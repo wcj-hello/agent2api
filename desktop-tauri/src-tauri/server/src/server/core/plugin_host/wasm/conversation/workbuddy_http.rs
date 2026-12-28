@@ -35,6 +35,15 @@ const ORIGINS: [&str; 3] = [
 ];
 /// 固定入口接受的对话正文字节数，与插件通道的单条消息上限对齐；超限在发往上游前拦下并给出可读原因。
 pub(in crate::server::core::plugin_host) const MAX_BODY: usize = 128 * 1024 * 1024;
+/// 宿主亲眼确认上游返回 HTTP 400 / 11128（unapproved channel）未受理后，
+/// 单次 WorkBuddy 对话调用内最多允许的重发次数（兼容插件两级指纹改写兜底）。
+pub(in crate::server::core::plugin_host::wasm::conversation) const MAX_IN_CALL_RETRIES: u8 = 2;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GatePhase {
+    Prepare,
+    InFlight,
+}
 const MAX_ENCODED: usize = ((MAX_BODY + 2) / 3) * 4;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_NODES: usize = 65_536;
@@ -92,7 +101,7 @@ impl WorkBuddyExecution {
         let usage = host.activity.acquire().ok_or_else(unavailable)?;
         let mut execution = Self { host, runtime: Some(runtime), usage: Some(usage), active: false,
             call_cancel: binding.call_cancel.clone(), call_ended: binding.signal.ended.clone() };
-        binding.with_gate(false, |_| {
+        binding.with_gate(GatePhase::Prepare, |_| {
             execution.host.embedded.active.fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| count.checked_add(1))
                 .map_err(|_| unavailable())?;
             execution.active = true;
@@ -149,7 +158,7 @@ impl Context {
             };
             deadline.check()?;
             ticket.binding.shared.upgrade().ok_or_else(unavailable)?.options.check_url(&url, false)?;
-            ticket.binding.with_gate(true, |_| Ok(()))?;
+            ticket.binding.with_gate(GatePhase::InFlight, |_| Ok(()))?;
             material.params["url"] = json!(url);
             material.url = url;
             let Material { params, bytes, headers, url } = material;
@@ -202,24 +211,44 @@ fn prepare(context: &Context, params: &Value, deadline: script::HttpDeadline) ->
         preparation: call.preparation.clone(), egress: Arc::downgrade(egress),
     };
     let execution = WorkBuddyExecution::capture(context, &binding)?;
-    let path = binding.with_gate(false, |state| {
+    let path = binding.with_gate(GatePhase::Prepare, |state| {
         let original = binding.egress.upgrade().ok_or_else(unavailable)?;
         if !original.matches(&Arc::downgrade(&binding.signal), PROVIDER, &binding.account) { return Err(unavailable()); }
+        let is_retry = state.http_submission;
+        if is_retry && (!state.workbuddy_retry_allowed || state.workbuddy_retries_used >= MAX_IN_CALL_RETRIES) {
+            return Err(unavailable());
+        }
         // 与close共用原Signal门；永久freeze成功后，任何take/冻结/传输失败均不恢复机会。
         binding.preparation.freeze().map_err(|_| unavailable())?;
+        if is_retry {
+            // 新一轮调用内重发开始前撤销上一轮 400 留下的外层放行确认，
+            // 防止重发在 preflight / 发送前取消或超时失败后仍误判为安全拒收。
+            binding.preparation.revoke_unsubmitted_http_rejection();
+        }
+        let next_retries = if is_retry { state.workbuddy_retries_used + 1 } else { 0 };
+        let final_attempt = next_retries >= MAX_IN_CALL_RETRIES;
         state.http_submission = true;
+        state.workbuddy_retry_allowed = false;
+        state.workbuddy_retries_used = next_retries;
         // Replay内部锁已退出才取出口槽；不同时嵌套这两把锁，也不从JSON代理补路径。
-        original.take_path().map_err(|_| unavailable())
+        original.take_workbuddy_path(final_attempt).map_err(|_| unavailable())
     })?;
     Ok(Some(Prepared { ticket: SendTicket { binding }, path, material, execution }))
 }
 
 impl Binding {
-    fn with_gate<R>(&self, submitted: bool, action: impl FnOnce(&mut EndState) -> Result<R, proto::WireError>) -> Result<R, proto::WireError> {
+    fn with_gate<R>(&self, phase: GatePhase, action: impl FnOnce(&mut EndState) -> Result<R, proto::WireError>) -> Result<R, proto::WireError> {
         // 短锁序固定Signal→原Host生命周期→原Runtime只读；锁内不等待、构建客户端或发网。
         let mut state = self.signal.state.try_lock().map_err(|_| unavailable())?;
+        let phase_ok = match phase {
+            GatePhase::Prepare => {
+                !state.http_submission
+                    || (state.workbuddy_retry_allowed && state.workbuddy_retries_used < MAX_IN_CALL_RETRIES)
+            }
+            GatePhase::InFlight => state.http_submission && !state.workbuddy_retry_allowed,
+        };
         if !state.guard_issued || state.consumer || state.execution.is_some() || state.task_issued
-            || state.source_issued || state.record.is_some() || state.http_submission != submitted
+            || state.source_issued || state.record.is_some() || !phase_ok
             || self.signal.ended.is_cancelled() || self.call_cancel.is_cancelled()
             || self.deadline.check().is_err() || self.headers_deadline.check().is_err() {
             return Err(unavailable());
@@ -260,7 +289,7 @@ impl SendTicket {
             return Err(integrity_mismatch());
         }
         self.binding.headers_deadline.check()?;
-        self.binding.with_gate(true, |_| {
+        self.binding.with_gate(GatePhase::InFlight, |_| {
             // 本次票按值消费；此freeze只再次核原活动代次，不签发或放回新的发送票。
             self.binding.preparation.freeze().map_err(|_| unavailable())
         })
@@ -444,6 +473,10 @@ fn bad_params(message: impl Into<String>) -> proto::WireError {
     proto::WireError::with_code(message, "bad_params")
 }
 
+fn account_request_invalid(message: impl Into<String>) -> proto::WireError {
+    proto::WireError::with_code(message, "account_request_invalid")
+}
+
 fn payload_too_large() -> proto::WireError {
     proto::WireError::with_code(
         format!("WorkBuddy 国内版请求内容超过 {} MiB 上限，请缩短对话历史或减少图片后重试", MAX_BODY / (1024 * 1024)),
@@ -484,19 +517,19 @@ fn non_stream_request() -> proto::WireError {
 }
 
 pub(super) fn invalid_endpoint() -> proto::WireError {
-    bad_params("WorkBuddy 国内版对话地址无效（仅允许官方国内对话端点），请检查账号端点设置或重新登录")
+    account_request_invalid("WorkBuddy 国内版对话地址无效（仅允许官方国内对话端点），请检查账号端点设置或重新登录")
 }
 
 fn invalid_token() -> proto::WireError {
-    bad_params("WorkBuddy 国内版账号登录令牌缺失或格式无效，请重新登录账号")
+    account_request_invalid("WorkBuddy 国内版账号登录令牌缺失或格式无效，请重新登录账号")
 }
 
 fn invalid_header_chars() -> proto::WireError {
-    bad_params("WorkBuddy 国内版请求头包含无效字符，请检查账号信息（如部门名称）或自定义客户端标识")
+    account_request_invalid("WorkBuddy 国内版请求头包含无效字符，请检查账号信息（如部门名称）或自定义客户端标识")
 }
 
 fn invalid_headers() -> proto::WireError {
-    bad_params("WorkBuddy 国内版请求头不合规或超出上限，请检查自定义请求头及插件版本")
+    account_request_invalid("WorkBuddy 国内版请求头不合规或超出上限，请检查自定义请求头及插件版本")
 }
 
 fn incompatible_params() -> proto::WireError {
@@ -542,7 +575,7 @@ mod tests {
             "url": "https://www.codebuddy.cn/v2/chat/completions"
         }))
         .unwrap_err();
-        assert_eq!(err.code.as_deref(), Some("bad_params"));
+        assert_eq!(err.code.as_deref(), Some("account_request_invalid"));
         assert_eq!(err.message, invalid_endpoint().message);
     }
 
@@ -582,6 +615,7 @@ mod tests {
             "Accept": "text/event-stream"
         }))
         .unwrap_err();
+        assert_eq!(missing_token.code.as_deref(), Some("account_request_invalid"));
         assert_eq!(missing_token.message, invalid_token().message);
 
         let invalid_chars = validate_headers(&json!({
@@ -591,6 +625,7 @@ mod tests {
             "X-Department-Info": "line1\nline2"
         }))
         .unwrap_err();
+        assert_eq!(invalid_chars.code.as_deref(), Some("account_request_invalid"));
         assert_eq!(invalid_chars.message, invalid_header_chars().message);
 
         let forbidden = validate_headers(&json!({
@@ -600,6 +635,7 @@ mod tests {
             "Cookie": "sid=1"
         }))
         .unwrap_err();
+        assert_eq!(forbidden.code.as_deref(), Some("account_request_invalid"));
         assert_eq!(forbidden.message, invalid_headers().message);
     }
 

@@ -25,8 +25,8 @@ Agent2API 是一個 **AI 路由閘道 + Agent 客戶端接管**專案。它將�
 - 🔌 **統一模型介面** —— 支援 OpenAI Chat / Responses / Images 與 Anthropic Messages 協定，以及統一的模型清單；小浣熊、Loomy、ModelScope、WorkBuddy、豆包工作 提供文字生圖，小浣熊、Loomy、ModelScope 與 WorkBuddy 亦支援參考圖編輯；生圖與編輯也可由 AI 助手工具呼叫
 - 🧭 **AI 路由** —— 集中設定模型對應、帳號優先順序、負載平衡、工作階段黏性與失敗切換
 - 🤖 **Agent 客戶端接管** —— 管理本機客戶端的多套連線設定，匯入既有設定、預覽寫入內容並切換閘道或自訂服務
-- 🧩 **插件擴充** —— 額外供應商獨立安裝與更新，地區及額度池保持隔離。原基礎批包已補齊：CodeArts 對話、官方登入、託管續期與福利；CatPaw 對話、工具續接、圖片輸入與授權本機即時關聯；豆包工作對話、非同步回覆、圖片上傳及生圖、登入、本機匯入、簽到與任務領獎；MonkeyCode 國內及國際兩地獨立對話任務、工具橋、登入和每日簽到。MonkeyCode 任務及本機憑據讀取必須明確授權。Kiro 託管登入和明確登記後的 Cline Free 續期仍可使用；上述原始碼實作尚未以真實帳號驗收。
-- 🧰 **網頁工具模擬** —— 主程式共用適配層為明確宣告的智譜清言、DeepSeek 網頁與 Tabbit 模型轉換工具宣告、歷史及結果；預設開啟、可關閉，非網頁原生能力，尚未以真實帳號驗收。
+- 🧩 **插件擴充** —— 額外供應商、排程任務與用量採集透過獨立插件按需安裝與更新，不同地區與額度池彼此隔離；涉及本機憑據讀取或自動化任務等敏感操作需經明確授權
+- 🧰 **網頁工具模擬** —— 閘道內建統一的網頁工具適配層，為支援的網頁端模型提供標準協定相容的工具呼叫與結果回傳，預設開啟並可按需關閉
 - 🛡️ **出口代理** —— 帳號與更新任務可選擇代理池中的出口
 - 🔑 **閘道安全** —— 閘道金鑰可分權、面板登入支援人機驗證，未設定金鑰時預設拒絕模型請求
 - 📊 **請求報表** —— 請求量、成功率、Token 消耗、快取命中率與 365 天熱力圖
@@ -35,7 +35,7 @@ Agent2API 是一個 **AI 路由閘道 + Agent 客戶端接管**專案。它將�
 
 ## ❤️ 贊助商
 
-感謝北辰 API、IPWO 和 ProxyLane 三家贊助商對本專案的支持。
+感謝北辰 API 和 IPWO 兩家贊助商對本專案的支持。
 
 <table>
 <tr>
@@ -45,10 +45,6 @@ Agent2API 是一個 **AI 路由閘道 + Agent 客戶端接管**專案。它將�
 <tr>
 <td width="180" align="center"><a href="https://www.ipwo.net/?code=LQW28BAYK"><img src="../desktop-tauri/ui/assets/sponsors/ipwo.png" alt="IPWO" width="140" /><br /><strong>IPWO 家庭住宅 IP</strong></a></td>
 <td><strong>動態、靜態與不限量住宅代理，依需求選擇網路出口。</strong><br />IPWO 提供多地區住宅 IP，支援國家及城市級定位，以及 HTTP(S) / SOCKS5 協定。取得代理位址後，可在 Agent2API「網路代理」中新增，供帳號與服務線路使用。<br /><br /><a href="https://www.ipwo.net/?code=LQW28BAYK"><strong>了解方案 / 取得住宅 IP ↗</strong></a></td>
-</tr>
-<tr>
-<td width="180" align="center"><a href="https://proxylane.dev/zh-cn/isp-proxies?utm_source=agent2api&utm_medium=partnership&utm_campaign=agent2api_202610&utm_content=github_readme"><picture><source media="(prefers-color-scheme: dark)" srcset="../assets/proxylane-logo-for-dark-bg.png" /><img src="../assets/proxylane-logo-for-light-bg.png" alt="ProxyLane" width="140" /></picture><br /><strong>ProxyLane 靜態住宅 IP</strong></a></td>
-<td><strong>AI 帳號專用原生靜態住宅 IP，獨享出口不限流量。</strong><br />ProxyLane 提供靜態住宅 ISP 代理：IP 來自真實家庭寬頻營運商，Scamalytics 詐欺評分低，每個 IP 獨享且不限流量，$3.90 起。可在 Agent2API「網路代理」頁給每個帳號配一個出口，首次購買使用優惠碼 <code>AGENT2API25</code> 享 75 折。<br /><br /><a href="https://proxylane.dev/zh-cn/isp-proxies?utm_source=agent2api&utm_medium=partnership&utm_campaign=agent2api_202610&utm_content=github_readme"><strong>了解方案 / 取得靜態住宅 IP ↗</strong></a></td>
 </tr>
 </table>
 

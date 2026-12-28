@@ -27,10 +27,10 @@
 //!   · WorkBuddy / Qoder / Cline：设备授权轮询，网页端完全可用；
 //!   · AutoClaw（OAuth）：优先接收 loopback 回调，远程面板由网页端粘贴
 //!     最终回调地址兜底；CatPaw 由服务端 poll-token 兜底；
-//!   · 小浣熊：网页端把授权页切换到官方 `redirect` 分支，直接回到网关的
-//!     HTTP 回调 —— 前提是浏览器以回环地址访问面板（上游白名单只收
-//!     http://127.0.0.1 / localhost / [::1] + 显式端口，见
-//!     `raccoonCallbackOriginProblem`），不满足时发起前就弹指引拦下；
+//!   · 小浣熊：上游授权页白名单只接受 http://127.0.0.1 / localhost / [::1] +
+//!     显式端口。浏览器以回环地址访问面板时自动回跳接回；通过局域网 IP /
+//!     域名等远程地址访问时，不再拦截报错，而是省略 callbackOrigin 让网关
+//!     回退到本机回环回调地址，并在页面直接引导用户授权后复制回调链接粘贴提交；
 //!     Trae / Accio / CodeArts / Antigravity：网页端自动提供“粘贴回调地址”兜底。
 //!
 //! ── 壳特有命令的降级 ────────────────────────────────────────
@@ -730,7 +730,9 @@ pub fn shim_js() -> &'static str {
     noAuthReplay = noAuthReplay || sensitiveLogin || requestPath.indexOf('/api/plugins/desktop-import/chatglm/') === 0
       || requestPath.indexOf('/api/plugins/enrollment/') === 0
       || requestMethod === 'POST' && (requestPath === '/api/accounts/refresh' || requestPath === '/api/accounts/refresh-expiring'
-        || requestPath === '/api/accounts/checkin' || requestPath === '/api/checkin-activity'
+        || requestPath === '/api/accounts/checkin' || requestPath === '/api/accounts/checkin/cancel'
+        || requestPath === '/api/accounts/checkin/start'
+        || requestPath === '/api/checkin-activity'
         || requestPath === '/api/checkin-activity/reset'
         || requestPath === '/api/plugins/tasks/run' || requestPath === '/api/travel-schedule/run'
         || requestPath.endsWith('/growth/travel') || requestPath.endsWith('/growth/task') || requestPath.endsWith('/growth/school')
@@ -948,8 +950,12 @@ pub fn shim_js() -> &'static str {
     stateEmitTimer = setTimeout(async function () {
       stateEmitTimer = null;
       if (window.wbApp && window.wbApp.currentPage === 'accounts') return;
+      if (window.wbApp && typeof window.wbApp.refresh === 'function') {
+        stateListeners.forEach(function (cb) { try { cb({ refreshNeeded: true }); } catch (e) { console.warn(e); } });
+        return;
+      }
       try {
-        var next = await call('GET', '/api/session?accounts=index');
+        var next = await call('GET', '/api/session?accounts=index&models=0');
         stateListeners.forEach(function (cb) { try { cb(next); } catch (e) { console.warn(e); } });
       } catch (e) { /* 面板关闭中的正常失败 */ }
     }, 300);
@@ -1230,6 +1236,9 @@ pub fn shim_js() -> &'static str {
       if (dynamic && onlyExternal && config.mode === 'embedded' && hasUrl) {
         flow.notices.push('该供应商只支持外部浏览器，授权页将在浏览器标签页中打开，不会伪装成内嵌窗口。');
       }
+      if (config.raccoonRemoteManual) {
+        flow.notices.push('当前通过远程地址访问面板，小浣熊授权完成后浏览器会跳转到本机回环地址（页面显示无法访问属正常现象），请直接复制浏览器地址栏中的完整回调地址粘贴到下方提交。');
+      }
       var interval = Number(started.pollIntervalMs);
       // 插件 pollIntervalMs=0 是回调型，不代表关闭网关 /wait；不用于猜 manualCallback。
       flow.pollIntervalMs = Number.isFinite(interval) && interval > 0
@@ -1270,7 +1279,13 @@ pub fn shim_js() -> &'static str {
             }
           } catch (e) { /* 显示安全链接兜底 */ }
           flow.browserOpened = opened;
-          if (!opened) showLinkFallback(authUrl);
+          if (!opened) {
+            if (dynamic) {
+              flow.hint = managedLoginText('浏览器拦截了新标签页，请复制上方链接手动打开');
+            } else {
+              showLinkFallback(authUrl);
+            }
+          }
         }
       } else if (popup && !popup.closed) {
         popup.close();
@@ -1278,7 +1293,9 @@ pub fn shim_js() -> &'static str {
       }
       emitLogin();
       var waiting = pollWait(flow);
-      if (!flow.manualCallback) return await waiting;
+      // 动态登录表单在网页端与桌面端统一展示页面内嵌的回调输入区，
+      // 不再在 10 秒后弹出独立的旧版黑色遮罩层；仅保留给未走动态表单的旧入口。
+      if (flow.dynamic || !flow.manualCallback) return await waiting;
       // 一个 /wait Promise 与安全粘贴 dialog 竞速，accepted 后仍等待同一个终态。
       var outcome = await Promise.race([
         waiting.then(function (session) { return { session: session }; },
@@ -1848,12 +1865,9 @@ pub fn shim_js() -> &'static str {
         flow.method = await selectedLoginMethod(target, options);
         if (desktop && flow.method.localOnly) throw new Error('此登录方式仅适用于本机网关');
         if (flow.canceled) throw canceledError();
-        if (target === 'raccoon') {
-          var problem = raccoonCallbackOriginProblem();
-          if (problem) await reportRaccoonCallbackProblem(problem);
-        }
+        var raccoonRemoteManual = target === 'raccoon' && Boolean(raccoonCallbackOriginProblem());
         var body = { provider: target, mode: 'external', methodIndex: options.methodIndex, locale: options.locale || 'zh-CN' };
-        if (target === 'raccoon') body.callbackOrigin = gatewayLocation.origin;
+        if (target === 'raccoon' && !raccoonRemoteManual) body.callbackOrigin = gatewayLocation.origin;
         if (flow.requestId) body.requestId = flow.requestId;
         if (Object.prototype.hasOwnProperty.call(options, 'inputs')) body.inputs = options.inputs;
         if (Object.prototype.hasOwnProperty.call(options, 'proxy')) body.proxy = options.proxy;
@@ -1863,6 +1877,7 @@ pub fn shim_js() -> &'static str {
         mode: mode || 'embedded',
         edition: edition || 'cn',
         autoOpenBrowser: !(options && options.autoOpenBrowser === false),
+        raccoonRemoteManual: target === 'raccoon' && Boolean(raccoonCallbackOriginProblem()),
       });
     },
     submitLoginCallback: function (state, callbackUrl) {
@@ -2063,13 +2078,16 @@ pub fn shim_js() -> &'static str {
     getTitleRoutes: function () { return call('GET', '/api/models/title-routes'); },
     saveTitleRoutes: function (payload) { return call('PUT', '/api/models/title-routes', payload); },
     setModelState: function (payload) { return call('POST', '/api/models/state', payload); },
+    setModelStatesBatch: function (payload) { return call('POST', '/api/models/state/batch', payload); },
+    setAutoEnableNewModels: function (enabled) { return call('POST', '/api/models/auto-enable', { autoEnableNewModels: Boolean(enabled) }); },
     // 第 4 / 第 5 个参数（思考等级 / 映射开关）都按「有没有传」决定是否进请求体：
     // 后端按「请求体里有没有这个键」区分三态，undefined 的键不会进 JSON
-    addModelMapping: function (alias, target, provider, reasoning, enabled, create) {
+    addModelMapping: function (alias, target, provider, reasoning, enabled, create, ownedBy) {
       var payload = { alias: alias, target: target, provider: provider };
       if (reasoning !== undefined) payload.reasoning = reasoning;
       if (enabled !== undefined) payload.enabled = enabled;
       if (create !== undefined) payload.create = create;
+      if (ownedBy !== undefined) payload.ownedBy = ownedBy;
       return call('POST', '/api/models/mappings', payload);
     },
     removeModelMapping: function (alias, target, provider) {
@@ -2093,12 +2111,16 @@ pub fn shim_js() -> &'static str {
     refreshFingerprintBank: function () { return call('POST', '/api/models/fingerprint/refresh', {}); },
     generateFingerprintChallenges: function (payload) { return call('POST', '/api/models/fingerprint/challenges', payload || {}); },
     analyzeFingerprint: function (payload) { return call('POST', '/api/models/fingerprint/analyze', payload || {}); },
+    getFingerprintRecords: function () { return call('GET', '/api/models/fingerprint/records'); },
+    saveFingerprintRecord: function (payload) { return call('POST', '/api/models/fingerprint/records', payload || {}); },
+    deleteFingerprintRecord: function (payload) { return call('POST', '/api/models/fingerprint/records/delete', payload || {}); },
 
     // ── 网关 API Key（多把）──
     getKeys: function () { return call('GET', '/api/keys'); },
     createKey: function (payload) { return call('POST', '/api/keys', payload || {}); },
     updateKey: function (id, patch) { return call('PATCH', '/api/keys/' + encodeURIComponent(id), patch); },
     deleteKey: function (id) { return call('DELETE', '/api/keys/' + encodeURIComponent(id)); },
+    cloneKey: function (id) { return call('POST', '/api/keys/' + encodeURIComponent(id) + '/clone', {}); },
     resetKeyUsage: function (id) { return call('POST', '/api/keys/' + encodeURIComponent(id) + '/reset-usage', {}); },
 
     // ── 多账号 ──
@@ -2108,6 +2130,8 @@ pub fn shim_js() -> &'static str {
     getAccount: function (id) { return call('GET', '/api/accounts/' + encodeURIComponent(id)); },
     getAccountSorting: function () { return call('GET', '/api/accounts/sorting'); },
     saveAccountSorting: function (payload) { return call('PUT', '/api/accounts/sorting', payload || {}); },
+    getProviderGroups: function () { return call('GET', '/api/accounts/provider-groups'); },
+    saveProviderGroups: function (payload) { return call('PUT', '/api/accounts/provider-groups', payload || {}); },
     switchAccount: function (id) { return call('POST', '/api/accounts/current', { id: id }); },
     refreshAccountToken: function (id) { return call('POST', '/api/accounts/refresh', id ? { id: id } : {}); },
     removeAccount: function (id) { return call('DELETE', '/api/accounts/' + encodeURIComponent(id)); },
@@ -2132,6 +2156,9 @@ pub fn shim_js() -> &'static str {
     clearRateLimits: function (id, model, includeProvider) {
       return call('POST', '/api/accounts/' + encodeURIComponent(id) + '/rate-limits/clear',
         model ? { model: model } : { includeProvider: includeProvider === true });
+    },
+    revealAccountCredentials: function (id, payload) {
+      return call('POST', '/api/accounts/' + encodeURIComponent(id) + '/reveal-credentials', payload || {});
     },
     batchAccounts: function (payload) {
       payload = payload || {};
@@ -2162,13 +2189,19 @@ pub fn shim_js() -> &'static str {
     getRoutingParallel: function () { return call('GET', '/api/routing/parallel'); },
     saveRoutingParallel: function (payload) { return call('PUT', '/api/routing/parallel', payload); },
     getRoutingConfig: function () { return call('GET', '/api/routing'); },
-    getRoutingWorkspace: function (model) { return call('GET', '/api/routing/workspace' + toQuery({ model: model })); },
+    getRoutingWorkspace: function (model, options) {
+      var query = { model: model };
+      if (options && options.rev) query.rev = options.rev;
+      return call('GET', '/api/routing/workspace' + toQuery(query));
+    },
     saveRoutingProfile: function (payload) { return call('PUT', '/api/routing/profile', payload || {}); },
     getRoutingGroups: function () { return call('GET', '/api/routing/groups'); },
     saveRoutingGroup: function (payload) { return call('PUT', '/api/routing/groups', payload); },
     previewRouting: function (payload) { return call('POST', '/api/routing/preview', payload); },
     getRoutingSticky: function (model) { return call('GET', '/api/routing/sticky' + toQuery({ model: model })); },
     clearRoutingSticky: function (payload) { return call('POST', '/api/routing/sticky/clear', payload || {}); },
+    getRoutingStickyCandidates: function (id) { return call('GET', '/api/routing/sticky/candidates' + toQuery({ id: id })); },
+    rebindRoutingSticky: function (payload) { return call('POST', '/api/routing/sticky/rebind', payload || {}); },
     getRoutingReplays: function (query) { return call('GET', '/api/routing/replays' + toQuery(query)); },
     getRoutingFlow: function (query) { return call('GET', '/api/routing/flow' + toQuery(query)); },
     getRoutingTrace: function (query) { return call('GET', '/api/routing/trace' + toQuery(query)); },
@@ -2243,7 +2276,16 @@ pub fn shim_js() -> &'static str {
       return call('GET', '/api/accounts/usage/snapshot' + (resultsRev ? '?resultsRev=' + encodeURIComponent(resultsRev) : ''));
     },
     getAccountConnections: function () { return call('GET', '/api/accounts/connections'); },
-    checkinAllAccounts: function (id) { return call('POST', '/api/accounts/checkin', id ? { id: id } : {}); },
+    checkinAllAccounts: function (arg) {
+      var body = typeof arg === 'string' ? { id: arg } : (arg && typeof arg === 'object' ? arg : {});
+      return call('POST', '/api/accounts/checkin', body);
+    },
+    stopCheckinAll: function () { return call('POST', '/api/accounts/checkin/cancel', {}); },
+    // 起一轮后台的手动批量签到（立刻回状态，不等跑完）与它的状态（进度 / 结果）。
+    startCheckinAll: function (arg) {
+      return call('POST', '/api/accounts/checkin/start', arg && typeof arg === 'object' ? arg : {});
+    },
+    getCheckinStatus: function () { return call('GET', '/api/accounts/checkin/status'); },
     getCampaignRewards: function (id) {
       return call('GET', '/api/accounts/' + encodeURIComponent(String(id || '')) + '/campaigns');
     },
@@ -2425,6 +2467,8 @@ pub fn shim_js() -> &'static str {
     checkUpdate: function () { return invokeShell('check_update'); },
     getUpdateStatus: function () { return call('GET', '/api/update/status'); },
     getAdvertisements: function () { return call('GET', '/api/advertisements'); },
+    getActiveVoucher: function () { return call('GET', '/api/vouchers/active'); },
+    claimVoucher: function (campaignId) { return call('POST', '/api/vouchers/claim', { campaignId: campaignId || '' }); },
     // 设置页「版本信息」：与桌面 bridge 的同名方法成对存在（两边必须一起加，
     // 少一边时那一半形态会报「桥接方法缺失」）。网页端没有壳侧的
     // package_info / WebView 版本，这里补的是**浏览器**那份：
@@ -2526,6 +2570,12 @@ pub fn shim_js() -> &'static str {
       return call('PUT', '/api/cors', { corsEnabled: enabled === true });
     },
 
+    // ── 额度快照只读接口（GET /v1/quota，默认关）──
+    getQuotaApi: function () { return call('GET', '/api/quota'); },
+    saveQuotaApi: function (enabled) {
+      return call('PUT', '/api/quota', { quotaApiEnabled: enabled === true });
+    },
+
     // ── 系统提示词与内容拦截降级 ──
     getPrompt: function () { return call('GET', '/api/prompt'); },
     getPromptRules: function () { return call('GET', '/api/prompt/rules'); },
@@ -2577,6 +2627,7 @@ pub fn shim_js() -> &'static str {
         apiKey: options && options.apiKey,
         client: options && options.client,
         origin: options && options.origin,
+        view: options && options.view,
       }));
     },
     // 积分报表（按账号 × 天的实测积分消耗）。档位与 dates 的口径同上，
@@ -2687,6 +2738,38 @@ pub fn shim_js() -> &'static str {
         newPassword: String(newPassword || ''),
       });
     },
+    changePanelUsername: function (currentPassword, newUsername) {
+      return call('POST', '/api/panel/change-username', {
+        currentPassword: String(currentPassword || ''),
+        newUsername: String(newUsername || ''),
+      });
+    },
+    getIpBlacklist: function () { return call('GET', '/api/panel/ip-blacklist'); },
+    saveIpBlacklistSettings: function (payload) {
+      return call('PUT', '/api/panel/ip-blacklist/settings', payload || {});
+    },
+    banIpAddress: function (payload) {
+      return call('POST', '/api/panel/ip-blacklist/ban', payload || {});
+    },
+    unbanIpAddress: function (ip) {
+      return call('POST', '/api/panel/ip-blacklist/unban', { ip: String(ip || '') });
+    },
+    clearIpBlacklist: function () { return call('POST', '/api/panel/ip-blacklist/clear', {}); },
+    getIpWhitelist: function () { return call('GET', '/api/panel/ip-whitelist'); },
+    saveIpWhitelistSettings: function (payload) {
+      return call('PUT', '/api/panel/ip-whitelist/settings', payload || {});
+    },
+    addIpWhitelistEntry: function (payload) {
+      return call('POST', '/api/panel/ip-whitelist/add', payload || {});
+    },
+    removeIpWhitelistEntry: function (cidr) {
+      return call('POST', '/api/panel/ip-whitelist/remove', { cidr: String(cidr || '') });
+    },
+    clearIpWhitelist: function () { return call('POST', '/api/panel/ip-whitelist/clear', {}); },
+    getApiKeyManagement: function () { return call('GET', '/api/panel/api-key-management'); },
+    saveApiKeyManagement: function (allow) {
+      return call('PUT', '/api/panel/api-key-management', { allowApiKeyManagement: allow === true });
+    },
 
     // ── models.dev 模型元数据（能力位与逐模型思考档位）──
     // 与上面几个开关同形：GET 读（开关 + 索引状态）、PUT 写开关；
@@ -2735,12 +2818,18 @@ pub fn shim_js() -> &'static str {
     // ── 余额自动查询调度策略 ──
     getUsageSchedule: function () { return call('GET', '/api/usage-schedule'); },
     saveUsageSchedule: function (patch) { return call('PUT', '/api/usage-schedule', patch); },
+    // ── Claude Code Auto mode 服务器端安全检查（safeguards）──
+    getSafeguards: function () { return call('GET', '/api/safeguards'); },
+    saveSafeguards: function (patch) { return call('PUT', '/api/safeguards', patch); },
     // ── 验证码令牌池（ZCode 活动套餐通道的补货节奏）──
     getCaptchaPool: function () { return call('GET', '/api/zcode/captcha-pool'); },
     saveCaptchaPool: function (patch) { return call('PUT', '/api/zcode/captcha-pool', patch); },
 
     // ── 调试模式 ──
-    getDebug: function () { return call('GET', '/api/debug'); },
+    getDebug: function (options) {
+      var path = options && options.lightweight ? '/api/debug?view=switch' : '/api/debug';
+      return call('GET', path);
+    },
     saveDebug: function (enabled) { return call('PUT', '/api/debug', { debugMode: enabled }); },
     getDebugTraffic: function (id) {
       return call('GET', '/api/debug/traffic?id=' + encodeURIComponent(id));
@@ -2831,10 +2920,13 @@ pub fn shim_js() -> &'static str {
     getModelPricing: function () { return call('GET', '/api/model-pricing'); },
     saveModelPricing: function (payload) { return call('PUT', '/api/model-pricing', payload || {}); },
     refreshFxRate: function () { return call('POST', '/api/model-pricing/fx/refresh', {}); },
+
+    // ── 设置页一次取齐配置 ──
+    getSettingsBootstrap: function () { return call('GET', '/api/settings/bootstrap'); },
   };
 
   if (desktop) {
-    ['exportLogs', 'exportAccounts', 'exportAccountFiles', 'importAccounts',
+    ['exportLogs', 'importAccounts',
       'getSystemInfo', 'cloudSyncUpload', 'cloudSyncDownload', 'importCloudSyncKey',
       'checkUpdate', 'downloadUpdate', 'updateProgress', 'cancelUpdate', 'runInstaller',
       'installUpdate', 'startSystemdUpdate', 'startWindowsServiceUpdate', 'restartService'].forEach(function (name) { desktop[name] = webApi[name]; });

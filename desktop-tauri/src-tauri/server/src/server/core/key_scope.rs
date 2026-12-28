@@ -31,7 +31,7 @@ use std::collections::HashSet;
 
 use axum::extract::Request;
 
-use crate::server::core::api_keys::ApiKeyEntry;
+use crate::server::core::api_keys::{ApiKeyEntry, KeyListModes, ListMode};
 use crate::server::core::key_usage::KeyUsageLimit;
 
 /// 本次请求命中的 Key 所带来的限制（**已归一**：空列表 = 不限制）。
@@ -42,14 +42,16 @@ use crate::server::core::key_usage::KeyUsageLimit;
 /// （模型名、provider id 的比对历来忽略大小写，见 `model_rules` 模块头）。
 #[derive(Clone, Debug, Default)]
 pub struct KeyScope {
-    /// 允许的 provider id（小写），空集合 = 不限制
+    /// 提供商名单（小写），空集合 = 不限制
     allowed_providers: HashSet<String>,
-    /// 允许的账号 id（精确匹配），空集合 = 不限制
+    /// 账号名单（精确匹配），空集合 = 不限制
     allowed_accounts: HashSet<String>,
-    /// 直接绑定的对话路由组 id（精确匹配），空集合 = 不限制
+    /// 对话路由组名单（精确匹配），空集合 = 不限制
     allowed_routing_groups: HashSet<String>,
-    /// 允许的对外模型名（小写），空集合 = 不限制
+    /// 对外模型名名单（小写），空集合 = 不限制
     allowed_models: HashSet<String>,
+    /// 各维度的黑白名单模式（allow = 白名单，deny = 黑名单）
+    list_modes: KeyListModes,
     /// 命中的 Key id / 名称（仅用于用量限额核对与提示）
     key_id: Option<String>,
     key_name: Option<String>,
@@ -69,6 +71,7 @@ impl KeyScope {
             allowed_accounts: normalize_exact(&entry.allowed_accounts),
             allowed_routing_groups: normalize_exact(&entry.allowed_routing_groups),
             allowed_models: normalize(&entry.allowed_models),
+            list_modes: entry.list_modes,
             key_id: (!entry.id.is_empty()).then(|| entry.id.clone()),
             key_name: (!entry.name.is_empty()).then(|| entry.name.clone()),
             usage_limit: entry.usage_limit.clone().filter(KeyUsageLimit::is_active),
@@ -94,11 +97,29 @@ impl KeyScope {
         allowed_routing_groups: &[String],
         allowed_models: &[String],
     ) -> Self {
+        Self::from_lists_with_modes(
+            allowed_providers,
+            allowed_accounts,
+            allowed_routing_groups,
+            allowed_models,
+            KeyListModes::default(),
+        )
+    }
+
+    /// 由完整四维名单及各自黑白名单模式构造（空集合 = 该维度不限制）
+    pub fn from_lists_with_modes(
+        allowed_providers: &[String],
+        allowed_accounts: &[String],
+        allowed_routing_groups: &[String],
+        allowed_models: &[String],
+        list_modes: KeyListModes,
+    ) -> Self {
         Self {
             allowed_providers: normalize(allowed_providers),
             allowed_accounts: normalize_exact(allowed_accounts),
             allowed_routing_groups: normalize_exact(allowed_routing_groups),
             allowed_models: normalize(allowed_models),
+            list_modes,
             ..Self::default()
         }
     }
@@ -120,6 +141,7 @@ impl KeyScope {
             allowed_accounts: HashSet::new(),
             allowed_routing_groups: HashSet::new(),
             allowed_models: HashSet::new(),
+            list_modes: KeyListModes::default(),
             key_id: None,
             key_name: None,
             usage_limit: None,
@@ -137,6 +159,10 @@ impl KeyScope {
         scope.allowed_accounts = self.allowed_accounts.clone();
         scope.allowed_routing_groups = self.allowed_routing_groups.clone();
         scope.allowed_models = self.allowed_models.clone();
+        scope.list_modes = KeyListModes {
+            providers: ListMode::Allow,
+            ..self.list_modes
+        };
         scope.key_id = self.key_id.clone();
         scope.key_name = self.key_name.clone();
         scope.usage_limit = self.usage_limit.clone();
@@ -153,6 +179,7 @@ impl KeyScope {
         }
         let mut scope = self.clone();
         scope.allowed_providers = HashSet::from([normalize_one(provider)]);
+        scope.list_modes.providers = ListMode::Allow;
         scope.require_account = true;
         if !account.is_empty() {
             if scope.account_id.as_deref().is_some_and(|id| id != account) {
@@ -234,85 +261,223 @@ impl KeyScope {
 
     /// 允许请求普通模型 `model`（**对外模型名**，含映射 alias）？
     ///
-    /// 若这把 Key 仅绑定了路由组且未配置普通模型白名单，则普通模型不放行（路由组入口由
-    /// [`Self::allows_routing_group`] 放行）；若同时配置了路由组和模型，则二者取并集。
+    /// - 模型名单为空时：仅当路由组处于白名单模式且非空时拒绝普通模型，其余均放行；
+    /// - 模型名单非空时：白名单模式仅放行命中项，黑名单模式排除命中项。
     pub fn allows_model(&self, model: &str) -> bool {
         if self.allowed_models.is_empty() {
-            return self.allowed_routing_groups.is_empty();
+            return self.allowed_routing_groups.is_empty() || self.list_modes.routing_groups.is_deny();
         }
-        self.allowed_models.contains(&normalize_one(model))
+        let matched = self.allowed_models.contains(&normalize_one(model));
+        match self.list_modes.models {
+            ListMode::Allow => matched,
+            ListMode::Deny => !matched,
+        }
+    }
+
+    /// 等价模型名集合校验（用于供应商后缀/旧前缀双向兼容）：
+    /// - 白名单模式：命中任一等价名即放行；
+    /// - 黑名单模式：命中任一等价名即拦截。
+    pub fn allows_model_equivalents(&self, candidates: &[&str]) -> bool {
+        if self.allowed_models.is_empty() {
+            return self.allowed_routing_groups.is_empty() || self.list_modes.routing_groups.is_deny();
+        }
+        let matched = candidates
+            .iter()
+            .filter(|name| !name.trim().is_empty())
+            .any(|name| self.allowed_models.contains(&normalize_one(name)));
+        match self.list_modes.models {
+            ListMode::Allow => matched,
+            ListMode::Deny => !matched,
+        }
+    }
+
+    /// 允许在「模型测试」里测试指定 `(provider, model)`？
+    ///
+    /// - 先按普通模型权限判定（`allows_model` 放行则直接通过）；
+    /// - 否则，若该 Key 明确放行了某个自定义路由组（路由组白名单命中该组 ID，
+    ///   或模型白名单命中该组对外模型名且未被路由组黑名单排除），且该 `(provider, model)`
+    ///   属于该路由组中已纳入（`included == true`）的成员模型，同样放行；
+    /// - 仅配置了模型黑名单而未配置路由组白名单时，不会借由无关路由组绕过模型黑名单。
+    pub fn allows_test_model_with_profiles(
+        &self,
+        provider: &str,
+        model: &str,
+        profiles: &crate::server::config::RoutingProfiles,
+    ) -> bool {
+        if self.allows_model(model) {
+            return true;
+        }
+        let target_provider = provider.trim();
+        let target_model = model.trim();
+        if target_provider.is_empty() || target_model.is_empty() {
+            return false;
+        }
+        profiles.groups.values().any(|group| {
+            let group_explicitly_allowed = match self.list_modes.routing_groups {
+                ListMode::Allow if !self.allowed_routing_groups.is_empty() => {
+                    self.allowed_routing_groups.contains(group.id.trim())
+                        || (!self.allowed_models.is_empty()
+                            && !self.list_modes.models.is_deny()
+                            && self.allowed_models.contains(&normalize_one(&group.model)))
+                }
+                _ => {
+                    !self.allowed_models.is_empty()
+                        && !self.list_modes.models.is_deny()
+                        && self.allows_routing_group(&group.id, &group.model)
+                }
+            };
+            group_explicitly_allowed
+                && group.members.iter().any(|member| {
+                    member.included
+                        && member.provider.trim().eq_ignore_ascii_case(target_provider)
+                        && member.model.trim().eq_ignore_ascii_case(target_model)
+                })
+        })
+    }
+
+    /// 允许在「模型测试」里测试指定 `(provider, model)`（使用当前运行时路由配置）？
+    pub fn allows_test_model(&self, provider: &str, model: &str) -> bool {
+        let profiles = crate::server::config::routing_profiles();
+        self.allows_test_model_with_profiles(provider, model, &profiles)
     }
 
     /// 允许通过路由组入口调用？
     ///
-    /// 路由组白名单与普通模型白名单均为空时放行全部；否则按路由组 ID 精确命中或按其对外模型名命中。
+    /// - 路由组名单与模型名单均为空时放行全部；
+    /// - 路由组为黑名单模式时，命中路由组黑名单直接拒绝，否则继续检查模型名单；
+    /// - 路由组为白名单模式且非空时，命中路由组白名单放行，或命中模型白名单（白名单模式）放行；
+    /// - 路由组名单为空时，按模型名单的黑白名单规则判定其对外模型名。
     pub fn allows_routing_group(&self, group_id: &str, group_model: &str) -> bool {
         if self.allowed_models.is_empty() && self.allowed_routing_groups.is_empty() {
             return true;
         }
         let gid = group_id.trim();
-        (!gid.is_empty() && self.allowed_routing_groups.contains(gid))
-            || (!group_model.trim().is_empty() && self.allowed_models.contains(&normalize_one(group_model)))
+        let gmodel = normalize_one(group_model);
+        if !self.allowed_routing_groups.is_empty() {
+            let group_hit = !gid.is_empty() && self.allowed_routing_groups.contains(gid);
+            match self.list_modes.routing_groups {
+                ListMode::Deny => {
+                    if group_hit {
+                        return false;
+                    }
+                    if self.allowed_models.is_empty() {
+                        return true;
+                    }
+                    let model_hit = !gmodel.is_empty() && self.allowed_models.contains(&gmodel);
+                    return match self.list_modes.models {
+                        ListMode::Allow => model_hit,
+                        ListMode::Deny => !model_hit,
+                    };
+                }
+                ListMode::Allow => {
+                    if group_hit {
+                        return true;
+                    }
+                    if !self.allowed_models.is_empty() && !self.list_modes.models.is_deny() {
+                        return !gmodel.is_empty() && self.allowed_models.contains(&gmodel);
+                    }
+                    return false;
+                }
+            }
+        }
+        let model_hit = !gmodel.is_empty() && self.allowed_models.contains(&gmodel);
+        match self.list_modes.models {
+            ListMode::Allow => model_hit,
+            ListMode::Deny => !model_hit,
+        }
     }
 
     /// 允许路由到 `provider`（provider id）？
     pub fn allows_provider(&self, provider: &str) -> bool {
-        self.allowed_providers.is_empty() || self.allowed_providers.contains(&normalize_one(provider))
+        if self.allowed_providers.is_empty() {
+            return true;
+        }
+        let matched = self.allowed_providers.contains(&normalize_one(provider));
+        match self.list_modes.providers {
+            ListMode::Allow => matched,
+            ListMode::Deny => !matched,
+        }
     }
 
     /// 允许使用指定账号？
     pub fn allows_account(&self, account_id: &str) -> bool {
         let id = account_id.trim();
         if id.is_empty() {
-            return !self.restricts_accounts();
+            if self.account_id.is_some() {
+                return false;
+            }
+            return self.allowed_accounts.is_empty() || self.list_modes.accounts.is_deny();
         }
         if self.account_id.as_deref().is_some_and(|pinned| pinned != id) {
             return false;
         }
-        self.allowed_accounts.is_empty() || self.allowed_accounts.contains(id)
+        if self.allowed_accounts.is_empty() {
+            return true;
+        }
+        let matched = self.allowed_accounts.contains(id);
+        match self.list_modes.accounts {
+            ListMode::Allow => matched,
+            ListMode::Deny => !matched,
+        }
     }
 
-    /// 允许的指定账号 ID 集合（排序副本；空 = 不限制）
+    /// 允许的指定账号 ID 集合（排序副本；空或黑名单模式 = 空表）
     pub fn allowed_account_ids(&self) -> Vec<String> {
-        sorted(&self.allowed_accounts)
+        if self.list_modes.accounts.is_deny() {
+            Vec::new()
+        } else {
+            sorted(&self.allowed_accounts)
+        }
     }
 
-    /// 白名单里的 provider id（小写、排序；未限制 = 空表）。
+    /// 白名单里的 provider id（小写、排序；未限制或黑名单模式 = 空表）。
     ///
     /// 目前唯一的消费方是模型测试的**直达选路**（`provider_loop` 的
     /// `ignore_model_gate`）：测试把家钉在白名单里，候选链直接取它 ——
     /// 被测的模型可能还没启用（先测通、再决定启不启用），按模型路由的
     /// 启停门禁不适用于这一跳。
     pub fn allowed_provider_ids(&self) -> Vec<String> {
-        sorted(&self.allowed_providers)
+        if self.list_modes.providers.is_deny() {
+            Vec::new()
+        } else {
+            sorted(&self.allowed_providers)
+        }
     }
 
     pub(crate) fn cache_identity(&self) -> String {
         serde_json::json!({
             "providers": sorted(&self.allowed_providers),
+            "providerMode": self.list_modes.providers.as_str(),
             "accounts": sorted(&self.allowed_accounts),
+            "accountMode": self.list_modes.accounts.as_str(),
             "routingGroups": sorted(&self.allowed_routing_groups),
+            "routingGroupMode": self.list_modes.routing_groups.as_str(),
             "models": sorted(&self.allowed_models),
+            "modelMode": self.list_modes.models.as_str(),
             "account": self.account_id,
             "requireAccount": self.require_account,
         })
         .to_string()
     }
 
-    /// 白名单的可读摘要（日志与错误文案用；空 = `不限制`）
+    /// 访问范围的可读摘要（日志与错误文案用；空 = `不限制`）
     pub fn describe(&self) -> String {
         let mut parts = Vec::new();
         if self.restricts_providers() {
-            parts.push(format!("提供商 {}", sorted(&self.allowed_providers).join("、")));
+            let verb = if self.list_modes.providers.is_deny() { "排除提供商" } else { "提供商" };
+            parts.push(format!("{verb} {}", sorted(&self.allowed_providers).join("、")));
         }
         if !self.allowed_accounts.is_empty() {
-            parts.push(format!("指定账号 {} 个", self.allowed_accounts.len()));
+            let verb = if self.list_modes.accounts.is_deny() { "排除账号" } else { "指定账号" };
+            parts.push(format!("{verb} {} 个", self.allowed_accounts.len()));
         }
         if self.restricts_routing_groups() {
-            parts.push(format!("路由组 {} 个", self.allowed_routing_groups.len()));
+            let verb = if self.list_modes.routing_groups.is_deny() { "排除路由组" } else { "路由组" };
+            parts.push(format!("{verb} {} 个", self.allowed_routing_groups.len()));
         }
         if self.restricts_models() {
-            parts.push(format!("模型 {} 个", self.allowed_models.len()));
+            let verb = if self.list_modes.models.is_deny() { "排除模型" } else { "模型" };
+            parts.push(format!("{verb} {} 个", self.allowed_models.len()));
         }
         if parts.is_empty() {
             "提供商 不限制；模型 不限制".to_string()
@@ -365,6 +530,11 @@ pub fn allows_model(scope: Option<&KeyScope>, model: &str) -> bool {
     scope.map_or(true, |scope| scope.allows_model(model))
 }
 
+/// 等价模型名集合校验（用于供应商后缀/旧前缀双向兼容）
+pub fn allows_model_equivalents(scope: Option<&KeyScope>, candidates: &[&str]) -> bool {
+    scope.map_or(true, |scope| scope.allows_model_equivalents(candidates))
+}
+
 /// 同上，提供商维度
 pub fn allows_provider(scope: Option<&KeyScope>, provider: &str) -> bool {
     scope.map_or(true, |scope| scope.allows_provider(provider))
@@ -389,5 +559,159 @@ pub fn allows_model_or_group(scope: Option<&KeyScope>, model: &str) -> bool {
         scope.allows_routing_group(&group.id, &group.model)
     } else {
         scope.allows_model(model)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::server::config::{RoutingGroup, RoutingMember, RoutingProfiles};
+
+    fn sample_profiles() -> RoutingProfiles {
+        let group = RoutingGroup {
+            id: "deepseek-v4.1-flash".to_string(),
+            name: "DeepSeek Flash".to_string(),
+            model: "ds-v4.1-flash".to_string(),
+            description: String::new(),
+            owned_by: None,
+            matchers: Vec::new(),
+            strategy: "priority".to_string(),
+            sticky: "off".to_string(),
+            priority: None,
+            members: vec![
+                RoutingMember {
+                    id: "m1".to_string(),
+                    provider: "marvis".to_string(),
+                    model: "deepseek-v4.1-flash-official".to_string(),
+                    included: true,
+                    accounts: Vec::new(),
+                    account_scope: None,
+                    excluded_accounts: Vec::new(),
+                    account_order_mode: None,
+                },
+                RoutingMember {
+                    id: "m2".to_string(),
+                    provider: "raccoon".to_string(),
+                    model: "sn-deepseek-v4-1-flash-1214".to_string(),
+                    included: true,
+                    accounts: Vec::new(),
+                    account_scope: None,
+                    excluded_accounts: Vec::new(),
+                    account_order_mode: None,
+                },
+                RoutingMember {
+                    id: "m3".to_string(),
+                    provider: "raccoon".to_string(),
+                    model: "disabled-member-model".to_string(),
+                    included: false,
+                    accounts: Vec::new(),
+                    account_scope: None,
+                    excluded_accounts: Vec::new(),
+                    account_order_mode: None,
+                },
+            ],
+        };
+        let mut groups = BTreeMap::new();
+        groups.insert(group.id.clone(), group);
+        RoutingProfiles { groups, ..Default::default() }
+    }
+
+    #[test]
+    fn allows_test_model_permits_included_member_of_whitelisted_routing_group() {
+        let profiles = sample_profiles();
+        let scope = KeyScope::from_allowlists_full(
+            &[],
+            &[],
+            &["deepseek-v4.1-flash".to_string()],
+            &[],
+        );
+        // 普通模型直接调用仍被拒绝
+        assert!(!scope.allows_model("sn-deepseek-v4-1-flash-1214"));
+        // 路由组成员模型测试放行（大小写不敏感）
+        assert!(scope.allows_test_model_with_profiles("raccoon", "sn-deepseek-v4-1-flash-1214", &profiles));
+        assert!(scope.allows_test_model_with_profiles("RACCOON", "SN-DEEPSEEK-V4-1-FLASH-1214", &profiles));
+        assert!(scope.allows_test_model_with_profiles("marvis", "deepseek-v4.1-flash-official", &profiles));
+        // 未纳入（included=false）的成员、不匹配的 provider、无关模型均拒绝
+        assert!(!scope.allows_test_model_with_profiles("raccoon", "disabled-member-model", &profiles));
+        assert!(!scope.allows_test_model_with_profiles("marvis", "sn-deepseek-v4-1-flash-1214", &profiles));
+        assert!(!scope.allows_test_model_with_profiles("raccoon", "unrelated-model", &profiles));
+    }
+
+    #[test]
+    fn allows_test_model_permits_member_when_group_public_model_is_whitelisted() {
+        let profiles = sample_profiles();
+        let scope = KeyScope::from_allowlists_full(
+            &[],
+            &[],
+            &[],
+            &["ds-v4.1-flash".to_string()],
+        );
+        assert!(scope.allows_test_model_with_profiles("raccoon", "sn-deepseek-v4-1-flash-1214", &profiles));
+        assert!(!scope.allows_test_model_with_profiles("raccoon", "unrelated-model", &profiles));
+    }
+
+    #[test]
+    fn allows_test_model_does_not_bypass_model_denylist_without_group_whitelist() {
+        let profiles = sample_profiles();
+        let scope = KeyScope::from_lists_with_modes(
+            &[],
+            &[],
+            &[],
+            &["sn-deepseek-v4-1-flash-1214".to_string()],
+            KeyListModes {
+                models: ListMode::Deny,
+                ..KeyListModes::default()
+            },
+        );
+        assert!(!scope.allows_test_model_with_profiles("raccoon", "sn-deepseek-v4-1-flash-1214", &profiles));
+        assert!(scope.allows_test_model_with_profiles("marvis", "deepseek-v4.1-flash-official", &profiles));
+    }
+
+    #[test]
+    fn allows_test_model_respects_routing_group_denylist_with_model_whitelist() {
+        let profiles = sample_profiles();
+        let scope = KeyScope::from_lists_with_modes(
+            &[],
+            &[],
+            &["deepseek-v4.1-flash".to_string()],
+            &["ds-v4.1-flash".to_string()],
+            KeyListModes {
+                routing_groups: ListMode::Deny,
+                models: ListMode::Allow,
+                ..KeyListModes::default()
+            },
+        );
+        assert!(!scope.allows_test_model_with_profiles("raccoon", "sn-deepseek-v4-1-flash-1214", &profiles));
+    }
+
+    #[test]
+    fn allows_model_equivalents_supports_bidirectional_allow_and_deny() {
+        let allow_legacy = KeyScope::from_lists_with_modes(
+            &[],
+            &[],
+            &[],
+            &["小浣熊/glm-4.6".to_string()],
+            KeyListModes {
+                models: ListMode::Allow,
+                ..KeyListModes::default()
+            },
+        );
+        assert!(allow_legacy.allows_model_equivalents(&["glm-4.6/小浣熊", "小浣熊/glm-4.6"]));
+        assert!(!allow_legacy.allows_model_equivalents(&["glm-4.6/其他", "其他/glm-4.6"]));
+
+        let deny_legacy = KeyScope::from_lists_with_modes(
+            &[],
+            &[],
+            &[],
+            &["小浣熊/glm-4.6".to_string()],
+            KeyListModes {
+                models: ListMode::Deny,
+                ..KeyListModes::default()
+            },
+        );
+        assert!(!deny_legacy.allows_model_equivalents(&["glm-4.6/小浣熊", "小浣熊/glm-4.6"]));
+        assert!(deny_legacy.allows_model_equivalents(&["glm-4.6/其他", "其他/glm-4.6"]));
     }
 }

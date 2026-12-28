@@ -213,6 +213,47 @@ pub fn resolve(provider: &Value, requested: &str) -> Option<(String, Option<Stri
     })
 }
 
+/// 已由路由分组选定上游目标模型时的直接解析（不经别名重定向）：
+/// 只查 `models[]` 中对应的原始模型条目，返回清单中的精确大小写与默认思考等级绑定。
+pub fn resolve_direct(provider: &Value, target_model: &str) -> Option<(String, Option<String>)> {
+    if !provider
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let models = provider.get("models").and_then(Value::as_array)?;
+    let mappings = provider
+        .get("mappings")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let level = |entry: &Value| {
+        entry
+            .get("reasoning")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string)
+    };
+    let model = models
+        .iter()
+        .find(|model| model_id(model).eq_ignore_ascii_case(target_model))?;
+    let native_id = model_id(model);
+    let default = mappings.iter().find(|mapping| {
+        mapping
+            .get("alias")
+            .and_then(Value::as_str)
+            .is_some_and(|alias| alias == native_id)
+            && mapping
+                .get("target")
+                .and_then(Value::as_str)
+                .is_some_and(|target| target.eq_ignore_ascii_case(&native_id))
+    });
+    Some((native_id, default.and_then(level).or_else(|| level(model))))
+}
+
 /// 把一条自定义提供商模型条目补齐 `models.dev` 元数据并叠加用户能力覆盖。
 ///
 /// 优先级与内置提供商一致：**用户覆盖 > models.dev > 未声明**。
@@ -291,6 +332,22 @@ pub fn public_models(provider: &Value) -> Vec<Value> {
                 object.insert("output_modalities".to_string(), json!(["image"]));
                 object.insert("supports_image_generation".to_string(), Value::Bool(true));
                 object.insert("supports_image_editing".to_string(), Value::Bool(true));
+            } else if effective_protocol == super::PROTOCOL_IMAGES_EDITS {
+                // 只改图：**不能**标成可生图（否则模型列表与生图入口都以为它能出图）。
+                object.insert("kind".to_string(), Value::String("image".to_string()));
+                object.insert("output_modalities".to_string(), json!(["image"]));
+                object.insert("supports_image_generation".to_string(), Value::Bool(false));
+                object.insert("supports_image_editing".to_string(), Value::Bool(true));
+            } else if super::is_speech_protocol(&effective_protocol) {
+                object.insert("kind".to_string(), Value::String("speech".to_string()));
+                object.remove("output_modalities");
+                object.remove("supports_image_generation");
+                object.remove("supports_image_editing");
+            } else if super::is_transcription_protocol(&effective_protocol) {
+                object.insert("kind".to_string(), Value::String("transcription".to_string()));
+                object.remove("output_modalities");
+                object.remove("supports_image_generation");
+                object.remove("supports_image_editing");
             } else if effective_protocol == super::PROTOCOL_EMBEDDINGS {
                 object.insert("kind".to_string(), Value::String("embedding".to_string()));
             } else if effective_protocol == super::PROTOCOL_RERANK {
@@ -543,5 +600,26 @@ mod tests {
             resolve(&previous_with_alias, "Kimi-K3"),
             Some(("Kimi-K3".to_string(), Some("high".to_string())))
         );
+    }
+
+    #[test]
+    fn resolve_direct_inherits_default_reasoning_without_alias_redirect() {
+        let provider = json!({
+            "id": "custom-route01",
+            "enabled": true,
+            "models": [
+                { "id": "Gemini-4-Neon", "enabled": true, "reasoning": "xhigh" },
+                { "id": "Other-Model", "enabled": true, "reasoning": "low" }
+            ],
+            "mappings": [
+                { "alias": "gemini-4-neon", "target": "Other-Model", "enabled": true, "reasoning": "low" }
+            ]
+        });
+        // 直接解析只匹配 models[] 里的原始目标模型，不被同名别名重定向到 Other-Model，同时保留默认思考等级绑定
+        assert_eq!(
+            resolve_direct(&provider, "gemini-4-neon"),
+            Some(("Gemini-4-Neon".to_string(), Some("xhigh".to_string())))
+        );
+        assert_eq!(resolve_direct(&provider, "unknown-model"), None);
     }
 }

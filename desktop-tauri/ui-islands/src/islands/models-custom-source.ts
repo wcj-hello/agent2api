@@ -30,6 +30,11 @@
 
 import { activeModelBindings, disableOtherModelBindings, normalizeModelBindingStates } from '../../../ui-shared/models-bindings'
 import {
+  normalizeImagesEditStyle,
+  normalizeOptionalImagesEditStyle,
+  type ImagesEditStyle,
+} from '../../../ui-shared/custom-provider-payload'
+import {
   CAPABILITY_KEYS, REASONING_LEVELS_KEY, normalizeCapabilities, normalizeReasoningLevels,
   type CapabilityPatchValue,
 } from './model-capability'
@@ -102,10 +107,16 @@ export type ManageModel = {
   upstreamStatus?: 'undeployed' | null
   /** 自定义提供商模型显式指定的协议（空串 / undefined = 跟随提供商默认或模板推导） */
   protocol?: string
-  /** 自定义提供商模型实际生效的协议（chat_completions / responses / anthropic / gemini / images / embeddings / rerank / decisions / systemone） */
+  /** 自定义提供商模型实际生效的协议（chat_completions / responses / anthropic / gemini / images / images_edits / embeddings / rerank / decisions / systemone / tts / gemini_tts） */
   effectiveProtocol?: string
   /** 所属自定义提供商的默认协议 */
   providerProtocol?: string
+  /** 自定义提供商模型显式指定的图片编辑格式（空串 / undefined = 跟随提供商默认） */
+  imagesEditStyle?: ImagesEditStyle | ''
+  /** 自定义提供商模型实际生效的图片编辑格式（multipart / json） */
+  effectiveImagesEditStyle?: ImagesEditStyle
+  /** 所属自定义提供商的默认图片编辑格式 */
+  providerImagesEditStyle?: ImagesEditStyle
   pricing?: import('./model-pricing').ModelPricingInfo | null
 }
 
@@ -138,6 +149,8 @@ export type ManageView = {
   /** 候选思考等级（只有内置家那份响应带；缺了走 models-reasoning.ts 的兜底表） */
   reasoningLevels?: string[]
   pricingSettings?: import('./model-pricing').ModelPricingSettings | null
+  /** 刷新远程目录发现新模型时是否自动启用（默认 false） */
+  autoEnableNewModels?: boolean
 }
 
 /** 目录缓存里的一条自定义提供商记录（providers.js 的 customList()） */
@@ -147,6 +160,7 @@ export type CustomProviderModelRecord = {
   enabled?: unknown
   reasoning?: unknown
   protocol?: unknown
+  imagesEditStyle?: unknown
   /** 用户手动保存的能力位覆盖（稀疏表；整表写回时原样保留） */
   capabilities?: unknown
   /** 后端补齐的生效能力位（models.dev + 用户覆盖，只读，不写回存储） */
@@ -170,9 +184,42 @@ export type CustomProviderRecord = {
   baseUrl?: string
   urlSuffix?: string
   presetKey?: string
+  imagesEditStyle?: unknown
   createdAt?: unknown
   models?: CustomProviderModelRecord[]
   mappings?: Array<{ alias?: unknown; target?: unknown; enabled?: unknown; reasoning?: unknown }>
+}
+
+export const CUSTOM_IMAGES_EDIT_STYLE_OPTIONS = [
+  { value: 'multipart', label: '表单上传（multipart/form-data）', shortLabel: '表单上传' },
+  { value: 'json', label: '纯 JSON（images[].image_url）', shortLabel: '纯 JSON' },
+] as const
+
+export function customImagesEditStyleLabel(value: unknown, short = false): string {
+  const normalized = normalizeImagesEditStyle(value)
+  const hit = CUSTOM_IMAGES_EDIT_STYLE_OPTIONS.find(item => item.value === normalized)
+  if (!hit) return normalized
+  return short ? hit.shortLabel : hit.label
+}
+
+export function defaultProviderImagesEditStyle(
+  provider: CustomProviderRecord | null | undefined,
+): ImagesEditStyle {
+  const explicit = normalizeOptionalImagesEditStyle(provider?.imagesEditStyle)
+  if (explicit) return explicit
+  const preset = String(provider?.presetKey ?? '').trim().toLowerCase()
+  const base = String(provider?.baseUrl ?? '').trim().toLowerCase()
+  if (preset === 'sensenova' || /^https?:\/\/token\.sensenova\.cn(?:[/:]|$)/.test(base)) {
+    return 'json'
+  }
+  return 'multipart'
+}
+
+export function effectiveModelImagesEditStyle(
+  provider: CustomProviderRecord | null | undefined,
+  explicitStyle?: unknown,
+): ImagesEditStyle {
+  return normalizeOptionalImagesEditStyle(explicitStyle) || defaultProviderImagesEditStyle(provider)
 }
 
 export const CUSTOM_PROTOCOL_OPTIONS = [
@@ -181,10 +228,14 @@ export const CUSTOM_PROTOCOL_OPTIONS = [
   { value: 'anthropic', label: 'Anthropic - Messages', shortLabel: 'Anthropic Messages' },
   { value: 'gemini', label: 'Google - Gemini', shortLabel: 'Gemini' },
   { value: 'images', label: 'OpenAI - Images (/images/generations)', shortLabel: 'Images' },
+  { value: 'images_edits', label: 'OpenAI - Images Edit (/images/edits, JSON)', shortLabel: 'Images Edit' },
   { value: 'embeddings', label: 'OpenAI - Embeddings', shortLabel: 'Embeddings' },
   { value: 'rerank', label: 'Rerank (/rerank)', shortLabel: 'Rerank' },
   { value: 'decisions', label: 'OpenAI - Decisions (/decisions)', shortLabel: 'Decisions' },
   { value: 'systemone', label: 'System One (/systemone)', shortLabel: 'System One' },
+  { value: 'tts', label: 'OpenAI - Speech (/audio/speech)', shortLabel: 'Speech' },
+  { value: 'gemini_tts', label: 'Gemini - Speech (/audio/speech, 翻译)', shortLabel: 'Gemini Speech' },
+  { value: 'transcription', label: 'OpenAI - Transcription (/audio/transcriptions)', shortLabel: 'Transcription' },
 ] as const
 
 export type CustomProtocolValue = (typeof CUSTOM_PROTOCOL_OPTIONS)[number]['value']
@@ -226,6 +277,22 @@ export function previewCustomEndpointUrl(baseUrl: unknown, protocol: unknown, ur
   if (proto === 'images') {
     const cleanBase = base.replace(/\/images\/(?:generations|edits)$/i, '')
     return `${cleanBase}/images/generations${suffix}`
+  }
+  if (proto === 'images_edits') {
+    const cleanBase = base.replace(/\/images\/(?:generations|edits)$/i, '')
+    return `${cleanBase}/images/edits${suffix}`
+  }
+  if (proto === 'tts') {
+    const cleanBase = base.replace(/\/audio\/speech$/i, '')
+    return `${cleanBase}/audio/speech${suffix}`
+  }
+  if (proto === 'gemini_tts') {
+    const versioned = geminiVersionedBase(base)
+    return versioned ? `${versioned}/models/{model}:generateContent${suffix}` : ''
+  }
+  if (proto === 'transcription') {
+    const cleanBase = base.replace(/\/audio\/transcriptions$/i, '')
+    return `${cleanBase}/audio/transcriptions${suffix}`
   }
   if (proto === 'embeddings') {
     return `${base}/embeddings${suffix}`
@@ -431,6 +498,7 @@ type DraftModel = {
   enabled: boolean
   reasoning: string
   protocol?: CustomProtocolValue
+  imagesEditStyle?: ImagesEditStyle
   capabilities?: Record<string, number | boolean | string[]>
 }
 type DraftMapping = { alias: string; target: string; enabled: boolean; reasoning: string }
@@ -464,6 +532,8 @@ function draftOf(provider: CustomProviderRecord | null): { models: DraftModel[];
       }
       const protocol = normalizeCustomProtocol(model?.protocol)
       if (protocol) draft.protocol = protocol
+      const editStyle = normalizeOptionalImagesEditStyle(model?.imagesEditStyle)
+      if (editStyle) draft.imagesEditStyle = editStyle
       // 能力位覆盖**必须原样带回**：整表替换的语义下，草稿漏了它，用户填过的
       // 能力就会被一次「切开关」的提交顺手清掉
       draft.capabilities = sparseCapabilities(model?.capabilities)
@@ -509,6 +579,7 @@ export function buildView(id: string): { models: ManageModel[]; mappings: Manage
   const draft = draftOf(provider)
   const name = provider.name || id
   const providerProtocol = normalizeCustomProtocol(provider.protocol) || 'chat_completions'
+  const providerImagesEditStyle = defaultProviderImagesEditStyle(provider)
   const rawById = new Map<string, CustomProviderModelRecord>()
   for (const item of Array.isArray(provider.models) ? provider.models : []) {
     const key = norm(item?.id)
@@ -526,18 +597,25 @@ export function buildView(id: string): { models: ManageModel[]; mappings: Manage
       provider: id,
       providerLabel: name,
       source: '',
-      kind: effectiveProtocol === 'images'
+      kind: effectiveProtocol === 'images' || effectiveProtocol === 'images_edits'
         ? 'image'
         : effectiveProtocol === 'embeddings'
           ? 'embedding'
           : effectiveProtocol === 'rerank'
             ? 'rerank'
-            : (effectiveProtocol === 'decisions' || effectiveProtocol === 'systemone')
-              ? 'decision'
-              : (typeof raw?.kind === 'string' ? raw.kind : undefined),
-      output_modalities: effectiveProtocol === 'images' ? ['image'] : undefined,
+            : (effectiveProtocol === 'tts' || effectiveProtocol === 'gemini_tts')
+              ? 'speech'
+              : effectiveProtocol === 'transcription'
+                ? 'transcription'
+                : (effectiveProtocol === 'decisions' || effectiveProtocol === 'systemone')
+                  ? 'decision'
+                  : (typeof raw?.kind === 'string' ? raw.kind : undefined),
+      output_modalities: effectiveProtocol === 'images' || effectiveProtocol === 'images_edits'
+        ? ['image']
+        : undefined,
+      // images_edits 只改图：标成可生图会让模型列表与生图入口都以为它能出图。
       supports_image_generation: effectiveProtocol === 'images',
-      supports_image_editing: effectiveProtocol === 'images',
+      supports_image_editing: effectiveProtocol === 'images' || effectiveProtocol === 'images_edits',
       supports_embeddings: effectiveProtocol === 'embeddings',
       supports_rerank: effectiveProtocol === 'rerank',
       supports_decisions: effectiveProtocol === 'decisions' || effectiveProtocol === 'systemone',
@@ -546,6 +624,9 @@ export function buildView(id: string): { models: ManageModel[]; mappings: Manage
       protocol: model.protocol || '',
       effectiveProtocol,
       providerProtocol,
+      imagesEditStyle: model.imagesEditStyle || '',
+      effectiveImagesEditStyle: effectiveModelImagesEditStyle(provider, model.imagesEditStyle),
+      providerImagesEditStyle,
       // 优先使用后端叠加 models.dev 与用户覆盖后的只读字段；兼容旧版后端时回落到用户填写的稀疏表
       capabilities: raw?.effectiveCapabilities ?? (model.capabilities || {}),
       capOverrides: Array.isArray(raw?.capOverrides) ? raw.capOverrides : fallbackOverrides,
@@ -690,7 +771,12 @@ export async function removeMapping(id: string, alias: string, target: string): 
 }
 
 /** 登记一个模型（手动添加走它，判重口径与内置家一致） */
-export async function addModel(id: string, modelId: string, protocol?: string): Promise<void> {
+export async function addModel(
+  id: string,
+  modelId: string,
+  protocol?: string,
+  imagesEditStyle?: string,
+): Promise<void> {
   const value = String(modelId ?? '').trim()
   if (!value) throw new Error(t('请填写模型 ID'))
   await submit(id, draft => {
@@ -702,11 +788,13 @@ export async function addModel(id: string, modelId: string, protocol?: string): 
     }
     const provider = record(id)
     const resolvedProtocol = normalizeCustomProtocol(protocol) || inferOpencodeGoProtocol(provider, value)
+    const resolvedEditStyle = normalizeOptionalImagesEditStyle(imagesEditStyle)
     draft.models.push({
       id: value,
       enabled: true,
       reasoning: '',
       ...(resolvedProtocol ? { protocol: resolvedProtocol } : {}),
+      ...(resolvedEditStyle ? { imagesEditStyle: resolvedEditStyle } : {}),
     })
     return null
   })
@@ -751,6 +839,22 @@ export async function setModelProtocol(id: string, modelId: string, protocol: st
     const normalized = normalizeCustomProtocol(protocol)
     if (normalized) model.protocol = normalized
     else delete model.protocol
+    return null
+  })
+}
+
+/** 设置或清除单个自定义提供商模型的图片编辑格式（空串 / null = 跟随提供商默认） */
+export async function setModelImagesEditStyle(
+  id: string,
+  modelId: string,
+  imagesEditStyle: string | null,
+): Promise<void> {
+  await submit(id, draft => {
+    const model = draft.models.find(item => same(item.id, modelId))
+    if (!model) throw new Error(t('该提供商的清单里没有模型「{name}」', { name: modelId }))
+    const normalized = normalizeOptionalImagesEditStyle(imagesEditStyle)
+    if (normalized) model.imagesEditStyle = normalized
+    else delete model.imagesEditStyle
     return null
   })
 }
@@ -865,6 +969,7 @@ export type CustomSourceApi = {
   addModel: typeof addModel
   addModels: typeof addModels
   setModelProtocol: typeof setModelProtocol
+  setModelImagesEditStyle: typeof setModelImagesEditStyle
   removeModel: typeof removeModel
   removeModels: typeof removeModels
   setCapabilities: typeof setCapabilities
@@ -891,6 +996,7 @@ shared().wbModelsCustom = {
   addModel,
   addModels,
   setModelProtocol,
+  setModelImagesEditStyle,
   removeModel,
   removeModels,
   setCapabilities,

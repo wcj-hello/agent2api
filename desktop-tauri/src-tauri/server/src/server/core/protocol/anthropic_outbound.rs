@@ -128,9 +128,14 @@ pub fn anthropic_request_from_chat(chat: &Value, model: &str) -> Result<Value, C
     // thinking 先判定：它决定 max_tokens 的下限，也决定 temperature/top_p
     // 能不能带（见模块头第二条规则）
     let adaptive = super::anthropic_thinking::supports_adaptive(model);
-    let effort = chat.get("reasoning_effort").and_then(Value::as_str).map(str::trim)
-        .filter(|level| !level.is_empty() && !crate::server::core::model_rules::reasoning_is_off(level));
-    let thinking = effort.and_then(thinking_budget);
+    let effort = chat
+        .get("reasoning_effort")
+        .and_then(Value::as_str)
+        .map(|level| level.trim().to_ascii_lowercase())
+        .filter(|level| {
+            !level.is_empty() && !crate::server::core::model_rules::reasoning_is_off(level)
+        });
+    let thinking = effort.as_deref().and_then(thinking_budget);
     let mut max_tokens = ["max_tokens", "max_completion_tokens"]
         .iter()
         .find_map(|key| chat.get(*key).and_then(Value::as_i64).filter(|value| *value > 0))
@@ -257,21 +262,9 @@ fn anthropic_blocks_of(message: &Value, role: &str) -> Vec<Value> {
         return vec![block];
     }
     let mut blocks: Vec<Value> = Vec::new();
-    if role == "assistant" {
-        // 思考 → thinking 块（不带 signature：Chat 侧没有签名概念，
-        // 见 `anthropic.rs` 模块头的方向约定）
-        let reasoning = {
-            let from_field = string_field(message, "reasoning_content");
-            if from_field.is_empty() {
-                string_field(message, "reasoning")
-            } else {
-                from_field
-            }
-        };
-        if !reasoning.is_empty() {
-            blocks.push(json!({ "type": "thinking", "thinking": reasoning }));
-        }
-    }
+    // 历史 assistant 消息的 reasoning_content / reasoning 在 Chat 协议侧不携带
+    // Anthropic signature；重建无签名的 thinking 块会被 Claude 新模型强校验 400 拒收，
+    // 而 Anthropic 允许省略历史思考块，因此此处不再回放无签名 thinking 块。
     // 正文：字符串 / 块数组（图片 → image 块，见 [`image_to_anthropic`]）
     match message.get("content").unwrap_or(&Value::Null) {
         Value::String(text) => {

@@ -85,10 +85,76 @@ pub const KEY_API_KEYS: &str = "apiKeys";
 pub const KEY_API_KEY: &str = "apiKey";
 const LEGACY_ID: &str = "legacy";
 const LEGACY_NAME: &str = "默认 Key";
-/// 与旧版一致的最小长度
-pub const MIN_KEY_LENGTH: usize = 8;
+/// 新增/修改自定义 API Key 的最小长度（存量旧 Key 读取与鉴权不受影响）
+pub const MIN_KEY_LENGTH: usize = 16;
+/// 自定义 API Key 最大长度
+pub const MAX_KEY_LENGTH: usize = 256;
 /// 单把网关 Key 允许配置的最大并发上限（0 或 null = 不限制）
 pub const MAX_KEY_CONCURRENT: u32 = 10_000;
+
+/// 权限列表模式：白名单（仅允许所选）或黑名单（排除所选）。
+/// 列表为空时无论处于何种模式均表示该维度不限制。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ListMode {
+    #[default]
+    Allow,
+    Deny,
+}
+
+impl ListMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Deny => "deny",
+        }
+    }
+
+    pub fn is_deny(self) -> bool {
+        matches!(self, Self::Deny)
+    }
+
+    pub fn from_value_tolerant(value: Option<&Value>) -> Self {
+        match value.and_then(Value::as_str).map(str::trim) {
+            Some(s) if s.eq_ignore_ascii_case("deny") => Self::Deny,
+            _ => Self::Allow,
+        }
+    }
+
+    pub fn parse_strict(value: &Value, field: &str) -> Result<Self, String> {
+        match value {
+            Value::Null => Ok(Self::Allow),
+            Value::String(s) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("allow") {
+                    Ok(Self::Allow)
+                } else if trimmed.eq_ignore_ascii_case("deny") {
+                    Ok(Self::Deny)
+                } else {
+                    Err(format!("{field} 必须是 allow 或 deny"))
+                }
+            }
+            _ => Err(format!("{field} 必须是 allow 或 deny")),
+        }
+    }
+}
+
+/// 四个访问范围维度各自的黑白名单模式（默认全部为白名单，与旧版完全兼容）
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KeyListModes {
+    pub providers: ListMode,
+    pub accounts: ListMode,
+    pub routing_groups: ListMode,
+    pub models: ListMode,
+}
+
+/// PATCH 更新用的模式三态补丁（`None` = 该维度模式不动）
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KeyListModePatch {
+    pub providers: Option<ListMode>,
+    pub accounts: Option<ListMode>,
+    pub routing_groups: Option<ListMode>,
+    pub models: Option<ListMode>,
+}
 
 /// 一条 Key 记录
 #[derive(Clone, Debug)]
@@ -98,14 +164,18 @@ pub struct ApiKeyEntry {
     pub key: String,
     pub enabled: bool,
     pub created_at: i64,
-    /// 可用提供商白名单（provider id 字符串）；**空 = 不限制**（见模块头）
+    /// 到期时间（毫秒级 Unix 时间戳）；`None` = 永不过期
+    pub expires_at: Option<i64>,
+    /// 提供商名单（provider id 字符串）；**空 = 不限制**（见模块头）
     pub allowed_providers: Vec<String>,
-    /// 可用账号白名单（账号 id 字符串，精确匹配）；**空 = 不限制**
+    /// 账号名单（账号 id 字符串，精确匹配）；**空 = 不限制**
     pub allowed_accounts: Vec<String>,
-    /// 直接绑定的对话路由组白名单（路由组 id 字符串，精确匹配）；**空 = 不限制**
+    /// 对话路由组名单（路由组 id 字符串，精确匹配）；**空 = 不限制**
     pub allowed_routing_groups: Vec<String>,
-    /// 可用模型白名单（**对外模型名**，含映射 alias）；**空 = 不限制**
+    /// 模型名单（**对外模型名**，含映射 alias）；**空 = 不限制**
     pub allowed_models: Vec<String>,
+    /// 各维度是白名单（allow）还是黑名单（deny）
+    pub list_modes: KeyListModes,
     /// 用量限制（Token 用量或请求次数二选一，支持日/周/月/累计上限）；`None` = 不限制
     pub usage_limit: Option<KeyUsageLimit>,
     /// 同一时刻最多允许多少个请求并发执行；`None` = 不限制
@@ -184,6 +254,11 @@ fn parse_max_concurrent_tolerant(value: Option<&Value>) -> Option<u32> {
     }
 }
 
+/// 读侧容错解析 `expiresAt`：缺失 / null / 非正整数均视为永不过期（`None`）。
+fn parse_expires_at_tolerant(value: Option<&Value>) -> Option<i64> {
+    value?.as_i64().filter(|ts| *ts > 0)
+}
+
 /// 「有一把网关 Key 解不开」的**进程级一次性**告警。
 ///
 /// ── 为什么必须限流成一条 ────────────────────────────────────
@@ -240,8 +315,12 @@ fn decode_key(raw: &str, id: &str) -> (String, bool) {
 }
 
 impl ApiKeyEntry {
+    pub fn is_expired(&self) -> bool {
+        self.expires_at.is_some_and(|at| at <= now_millis())
+    }
+
     pub fn is_usable(&self) -> bool {
-        self.enabled && !self.key_unreadable && !self.key.is_empty()
+        self.enabled && !self.is_expired() && !self.key_unreadable && !self.key.is_empty()
     }
 
     /// 从一条 JSON 记录解析出条目（**密文与历史明文都能读**）。
@@ -283,10 +362,17 @@ impl ApiKeyEntry {
             key,
             enabled: !matches!(value.get("enabled"), Some(Value::Bool(false))),
             created_at: value.get("createdAt").and_then(Value::as_i64).unwrap_or(0),
+            expires_at: parse_expires_at_tolerant(value.get("expiresAt")),
             allowed_providers: string_list(value.get("allowedProviders")),
             allowed_accounts: exact_string_list(value.get("allowedAccounts")),
             allowed_routing_groups: exact_string_list(value.get("allowedRoutingGroups")),
             allowed_models: string_list(value.get("allowedModels")),
+            list_modes: KeyListModes {
+                providers: ListMode::from_value_tolerant(value.get("providerListMode")),
+                accounts: ListMode::from_value_tolerant(value.get("accountListMode")),
+                routing_groups: ListMode::from_value_tolerant(value.get("routingGroupListMode")),
+                models: ListMode::from_value_tolerant(value.get("modelListMode")),
+            },
             usage_limit: KeyUsageLimit::from_value(value.get("usageLimit")),
             max_concurrent: parse_max_concurrent_tolerant(value.get("maxConcurrent")),
             key_unreadable,
@@ -319,10 +405,15 @@ impl ApiKeyEntry {
             "key": key,
             "enabled": self.enabled,
             "createdAt": self.created_at,
+            "expiresAt": self.expires_at,
             "allowedProviders": list_value(&self.allowed_providers),
             "allowedAccounts": list_value(&self.allowed_accounts),
             "allowedRoutingGroups": list_value(&self.allowed_routing_groups),
             "allowedModels": list_value(&self.allowed_models),
+            "providerListMode": self.list_modes.providers.as_str(),
+            "accountListMode": self.list_modes.accounts.as_str(),
+            "routingGroupListMode": self.list_modes.routing_groups.as_str(),
+            "modelListMode": self.list_modes.models.as_str(),
             "usageLimit": self.usage_limit.as_ref().map(KeyUsageLimit::to_value).unwrap_or(Value::Null),
             "maxConcurrent": self.max_concurrent,
         }))
@@ -341,10 +432,16 @@ impl ApiKeyEntry {
             "masked": mask(&self.key),
             "enabled": self.enabled,
             "createdAt": self.created_at,
+            "expiresAt": self.expires_at,
+            "expired": self.is_expired(),
             "allowedProviders": list_value(&self.allowed_providers),
             "allowedAccounts": list_value(&self.allowed_accounts),
             "allowedRoutingGroups": list_value(&self.allowed_routing_groups),
             "allowedModels": list_value(&self.allowed_models),
+            "providerListMode": self.list_modes.providers.as_str(),
+            "accountListMode": self.list_modes.accounts.as_str(),
+            "routingGroupListMode": self.list_modes.routing_groups.as_str(),
+            "modelListMode": self.list_modes.models.as_str(),
             "usageLimit": self.usage_limit.as_ref().map(KeyUsageLimit::to_value).unwrap_or(Value::Null),
             "maxConcurrent": self.max_concurrent,
         })
@@ -412,6 +509,54 @@ pub fn stored_plaintext(stored: &str) -> String {
     decode_key(stored.trim(), LEGACY_ID).0
 }
 
+/// 仅含展示与状态字段的轻量 Key 元数据（不克隆整条 JSON，也不执行密文解密），
+/// 供报表与筛选选项高频回填名称和启用状态使用。
+#[derive(Clone, Debug)]
+pub struct ApiKeyMeta {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+}
+
+/// 读取全部 API Key 的轻量元数据（跳过密文解密）。
+pub fn list_meta() -> Vec<ApiKeyMeta> {
+    config::with_raw(|raw| {
+        if let Some(Value::Array(items)) = raw.get(KEY_API_KEYS) {
+            return items
+                .iter()
+                .filter_map(|value| {
+                    let raw_key = value.get("key")?.as_str()?.trim();
+                    if raw_key.is_empty() {
+                        return None;
+                    }
+                    let id = value
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty())?;
+                    Some(ApiKeyMeta {
+                        id: id.to_string(),
+                        name: value
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        enabled: !matches!(value.get("enabled"), Some(Value::Bool(false))),
+                    })
+                })
+                .collect();
+        }
+        match raw.get(KEY_API_KEY).and_then(Value::as_str).map(str::trim) {
+            Some(key) if !key.is_empty() => vec![ApiKeyMeta {
+                id: LEGACY_ID.to_string(),
+                name: LEGACY_NAME.to_string(),
+                enabled: true,
+            }],
+            _ => Vec::new(),
+        }
+    })
+    .unwrap_or_default()
+}
+
 /// 当前全部记录
 pub fn list() -> Vec<ApiKeyEntry> {
     enum Stored {
@@ -448,12 +593,14 @@ fn legacy_entry_from_str(stored: &str) -> Option<ApiKeyEntry> {
         key,
         enabled: true,
         created_at: 0,
+        expires_at: None,
         // 旧字段形态的 Key 从来没有白名单概念 —— 空 = 不限制，
         // 与它升级前的行为（放行一切）逐字一致
         allowed_providers: Vec::new(),
         allowed_accounts: Vec::new(),
         allowed_routing_groups: Vec::new(),
         allowed_models: Vec::new(),
+        list_modes: KeyListModes::default(),
         usage_limit: None,
         max_concurrent: None,
         key_unreadable,
@@ -545,38 +692,131 @@ pub fn active_keys_from(raw: &Map<String, Value>) -> Vec<String> {
 
 /// 按明文 Key 找出当前可用的记录；返回 None 不代表已经通过鉴权。
 /// 环境变量 Key 由模型鉴权入口单独识别，无效、停用或不可解密记录不会匹配。
+/// 全量遍历所有条目并使用常量时间比对，避免通过短路提前返回暴露命中位置。
 pub fn entry_for_key_from(raw: &Map<String, Value>, key: &str) -> Option<ApiKeyEntry> {
-    let env = crate::server::config::parse::env_api_key_value();
-    if env.as_deref() == Some(key) {
-        return None;
+    if let Some(env) = crate::server::config::parse::env_api_key_value() {
+        if crate::server::access::constant_time_eq(env.as_bytes(), key.as_bytes()) {
+            return None;
+        }
     }
-    entries_from(raw)
-        .into_iter()
-        .find(|entry| entry.is_usable() && entry.key == key)
+    let mut matched: Option<ApiKeyEntry> = None;
+    for entry in entries_from(raw) {
+        if !entry.is_usable() {
+            continue;
+        }
+        if crate::server::access::constant_time_eq(entry.key.as_bytes(), key.as_bytes())
+            && matched.is_none()
+        {
+            matched = Some(entry);
+        }
+    }
+    matched
 }
 
-/// 随机生成一把 Key：`sk-a2a-` + 32 位十六进制。
-///
-/// 项目刻意不引入随机数 crate（见 Cargo.toml 对 getrandom 的说明），这里用
-/// sha256(纳秒时间戳 + 进程 id + 单调计数 + 栈地址) 取前 16 字节：本地工具的
-/// 访问口令，防的是「猜到」而不是密码学攻击，这个熵源足够。
+/// 校验用户自定义的 API Key 强度（仅用于写入入口，绝不影响存量 Key 读取与鉴权）。
+pub fn validate_custom_key(raw: &str) -> Result<String, String> {
+    let key = raw.trim();
+    let len = key.chars().count();
+    if len < MIN_KEY_LENGTH {
+        return Err(format!("API Key 至少需要 {MIN_KEY_LENGTH} 个字符"));
+    }
+    if len > MAX_KEY_LENGTH {
+        return Err(format!("API Key 长度不能超过 {MAX_KEY_LENGTH} 个字符"));
+    }
+    if key.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+        return Err("API Key 不能包含空白或控制字符".to_string());
+    }
+    let lower = key.to_ascii_lowercase();
+    let body = ["sk-a2a-", "sk-ant-", "sk-proj-", "sk-", "api-", "key-", "token-", "bearer-"]
+        .into_iter()
+        .find_map(|prefix| lower.strip_prefix(prefix))
+        .unwrap_or(&lower);
+    let compact: String = body
+        .chars()
+        .filter(|ch| !matches!(ch, '-' | '_' | '.'))
+        .collect();
+    if compact.chars().count() < 4 {
+        return Err("API Key 有效字符过少，请使用更强的随机字符串".to_string());
+    }
+    let mut distinct = std::collections::HashSet::new();
+    for ch in compact.chars() {
+        distinct.insert(ch);
+    }
+    if distinct.len() < 4 {
+        return Err("API Key 字符过于单一，请至少包含 4 种不同字符".to_string());
+    }
+    if is_monotonic_ascii(&compact) {
+        return Err("API Key 不能是连续递增或递减序列".to_string());
+    }
+    if is_weak_key_body(&compact) {
+        return Err("API Key 过于常见或容易被猜测，请改用更强的随机字符串或留空自动生成".to_string());
+    }
+    Ok(key.to_string())
+}
+
+fn is_monotonic_ascii(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() < 4 || !bytes.iter().all(|b| b.is_ascii_alphanumeric()) {
+        return false;
+    }
+    let ascending = bytes.windows(2).all(|w| w[1] == w[0].saturating_add(1));
+    let descending = bytes.windows(2).all(|w| w[0] == w[1].saturating_add(1));
+    ascending || descending
+}
+
+fn is_weak_key_body(compact: &str) -> bool {
+    const WEAK_WORDS: &[&str] = &[
+        "password",
+        "passwd",
+        "admin",
+        "administrator",
+        "secret",
+        "apikey",
+        "testkey",
+        "example",
+        "default",
+        "changeme",
+        "qwerty",
+        "qwertyuiop",
+        "letmein",
+        "welcome",
+        "agent2api",
+        "workbuddy",
+        "123456",
+        "12345678",
+        "123456789",
+        "1234567890",
+        "000000",
+        "111111",
+    ];
+    for word in WEAK_WORDS {
+        if compact == *word {
+            return true;
+        }
+        if let Some(rest) = compact.strip_prefix(word) {
+            if rest.is_empty()
+                || rest.chars().all(|ch| ch.is_ascii_digit())
+                || rest.chars().all(|ch| ch == rest.chars().next().unwrap_or(ch))
+            {
+                return true;
+            }
+        }
+    }
+    if compact.len() <= 24 {
+        for unit in ["test", "demo", "key", "pass", "abc", "123", "xyz", "0123", "abcd"] {
+            if compact.len() % unit.len() == 0 && unit.repeat(compact.len() / unit.len()) == compact {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 随机生成一把 Key：`sk-a2a-` + 32 位十六进制（使用操作系统 CSPRNG）。
 pub fn generate() -> String {
-    use sha2::{Digest, Sha256};
-    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let counter = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let probe = 0u8;
-    let address = &probe as *const u8 as usize;
-    let mut hasher = Sha256::new();
-    hasher.update(nanos.to_le_bytes());
-    hasher.update(std::process::id().to_le_bytes());
-    hasher.update(counter.to_le_bytes());
-    hasher.update(address.to_le_bytes());
-    let digest = hasher.finalize();
-    let hex: String = digest.iter().take(16).map(|b| format!("{b:02x}")).collect();
+    let mut buf = [0u8; 16];
+    getrandom::getrandom(&mut buf).expect("系统随机源不可用");
+    let hex: String = buf.iter().map(|b| format!("{b:02x}")).collect();
     format!("sk-a2a-{hex}")
 }
 
@@ -696,6 +936,7 @@ pub fn encrypt_legacy_keys() -> usize {
 /// 是否在注册表里：那是管理 API（写入侧）的职责 —— 本模块是「存取 + 判定」，
 /// 校验集中在入口可以让「哪些值算合法」只有一处定义，而读侧永远宽容
 /// （见模块头那条硬不变量）。
+#[allow(clippy::too_many_arguments)]
 pub fn add(
     name: &str,
     key: Option<&str>,
@@ -703,20 +944,20 @@ pub fn add(
     allowed_accounts: Vec<String>,
     allowed_routing_groups: Vec<String>,
     allowed_models: Vec<String>,
+    list_modes: KeyListModes,
+    expires_at: Option<i64>,
     usage_limit: Option<KeyUsageLimit>,
     max_concurrent: Option<u32>,
 ) -> Result<ApiKeyEntry, String> {
     let mut entries = list();
     let key = match key.map(str::trim).filter(|k| !k.is_empty()) {
-        Some(given) => {
-            if given.chars().count() < MIN_KEY_LENGTH {
-                return Err(format!("API Key 至少需要 {MIN_KEY_LENGTH} 个字符"));
-            }
-            given.to_string()
-        }
+        Some(given) => validate_custom_key(given)?,
         None => generate(),
     };
-    if entries.iter().any(|entry| entry.key == key) {
+    if entries
+        .iter()
+        .any(|entry| crate::server::access::constant_time_eq(entry.key.as_bytes(), key.as_bytes()))
+    {
         return Err("这把 Key 已经存在".to_string());
     }
     let created_at = now_millis();
@@ -726,10 +967,12 @@ pub fn add(
         key,
         enabled: true,
         created_at,
+        expires_at: expires_at.filter(|ts| *ts > 0),
         allowed_providers,
         allowed_accounts,
         allowed_routing_groups,
         allowed_models,
+        list_modes,
         usage_limit: usage_limit.filter(KeyUsageLimit::is_active),
         max_concurrent: max_concurrent.filter(|v| *v > 0 && *v <= MAX_KEY_CONCURRENT),
         // 刚生成的 Key 当然是明文可读的，与降级态无关
@@ -742,13 +985,14 @@ pub fn add(
     Ok(entry)
 }
 
-/// 改名 / 启停 / 改白名单 / 改用量限制 / 改并发上限（`None` = 该项不动，与原来的两字段语义一致）。
+/// 改名 / 启停 / 改黑白名单 / 改有效期 / 改用量限制 / 改并发上限（`None` = 该项不动，与原来的两字段语义一致）。
 ///
 /// ── 白名单为什么用 `Option<Vec<String>>` 而不是 `Vec<String>` ──────
 /// `PATCH /api/keys/{id}` 是部分更新：旧版前端只发 `{name}` / `{enabled}`，
 /// 用 `Vec` 表达「不改」只能靠「空列表」，而那正是「清除限制」的语义 ——
 /// 于是「在管理页改个名字」会把已有的限制静默清掉。`Option` 把这两件事分开：
 /// `None` = 不动，`Some(vec![])` = 清成不限制，`Some(list)` = 设成 list。
+#[allow(clippy::too_many_arguments)]
 pub fn update(
     id: &str,
     name: Option<&str>,
@@ -757,6 +1001,8 @@ pub fn update(
     allowed_accounts: Option<Vec<String>>,
     allowed_routing_groups: Option<Vec<String>>,
     allowed_models: Option<Vec<String>>,
+    list_modes: KeyListModePatch,
+    expires_at: Option<Option<i64>>,
     usage_limit: Option<Option<KeyUsageLimit>>,
     max_concurrent: Option<Option<u32>>,
 ) -> Result<ApiKeyEntry, String> {
@@ -782,6 +1028,21 @@ pub fn update(
     if let Some(list) = allowed_models {
         entry.allowed_models = list;
     }
+    if let Some(mode) = list_modes.providers {
+        entry.list_modes.providers = mode;
+    }
+    if let Some(mode) = list_modes.accounts {
+        entry.list_modes.accounts = mode;
+    }
+    if let Some(mode) = list_modes.routing_groups {
+        entry.list_modes.routing_groups = mode;
+    }
+    if let Some(mode) = list_modes.models {
+        entry.list_modes.models = mode;
+    }
+    if let Some(expires) = expires_at {
+        entry.expires_at = expires.filter(|ts| *ts > 0);
+    }
     if let Some(limit) = usage_limit {
         entry.usage_limit = limit.filter(KeyUsageLimit::is_active);
     }
@@ -791,6 +1052,83 @@ pub fn update(
     let updated = entry.clone();
     save(&entries)?;
     Ok(updated)
+}
+
+/// 为克隆出的 Key 生成递增后缀名称（如 `原名-1`、`原名-2`）。
+///
+/// 仅当剥离末尾 `-数字` 后的前缀本身已存在于现有列表中时，才复用该前缀作为基准名
+/// （避免把 `gpt-4` 这类自带编号的名称误变成 `gpt-5`，同时让连续克隆 `原名-1` 得到 `原名-2`）。
+fn next_cloned_name(source_name: &str, existing: &[ApiKeyEntry]) -> String {
+    let trimmed = source_name.trim();
+    let base = if trimmed.is_empty() {
+        "Key"
+    } else if let Some((prefix, suffix)) = trimmed.rsplit_once('-') {
+        let is_positive_num = !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit());
+        if is_positive_num
+            && !prefix.is_empty()
+            && existing.iter().any(|entry| entry.name.trim() == prefix)
+        {
+            prefix
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+
+    let mut index: usize = 1;
+    loop {
+        let candidate = format!("{base}-{index}");
+        if !existing.iter().any(|entry| entry.name.trim() == candidate) {
+            return candidate;
+        }
+        index += 1;
+    }
+}
+
+/// 克隆一把已有 Key：自动生成全新密钥与 ID，继承原 Key 的全部配置（黑白名单、模式、
+/// 有效期、用量限制、并发上限、启用状态），名称自动附加递增后缀（如 `原名-1`），
+/// 并插入到原 Key 紧后方方便立刻查看与微调。
+pub fn clone_entry(id: &str) -> Result<ApiKeyEntry, String> {
+    let mut entries = list();
+    let Some(source_idx) = entries.iter().position(|entry| entry.id == id) else {
+        return Err("Key 不存在".to_string());
+    };
+    let source = entries[source_idx].clone();
+    let created_at = now_millis();
+    let mut id_suffix = entries.len();
+    let new_id = loop {
+        let candidate = format!("k{created_at:x}{id_suffix}");
+        if !entries.iter().any(|entry| entry.id == candidate) {
+            break candidate;
+        }
+        id_suffix += 1;
+    };
+    let new_key = loop {
+        let candidate = generate();
+        if !entries.iter().any(|entry| entry.key == candidate) {
+            break candidate;
+        }
+    };
+    let cloned = ApiKeyEntry {
+        id: new_id,
+        name: next_cloned_name(&source.name, &entries),
+        key: new_key,
+        enabled: source.enabled,
+        created_at,
+        expires_at: source.expires_at,
+        allowed_providers: source.allowed_providers,
+        allowed_accounts: source.allowed_accounts,
+        allowed_routing_groups: source.allowed_routing_groups,
+        allowed_models: source.allowed_models,
+        list_modes: source.list_modes,
+        usage_limit: source.usage_limit,
+        max_concurrent: source.max_concurrent,
+        key_unreadable: false,
+    };
+    entries.insert(source_idx + 1, cloned.clone());
+    save(&entries)?;
+    Ok(cloned)
 }
 
 /// 删除
@@ -916,4 +1254,95 @@ pub fn add_intl_to_workbuddy_allowlists() -> Vec<ApiKeyEntry> {
         }
     }
     touched
+}
+
+#[cfg(test)]
+mod clone_name_tests {
+    use super::*;
+
+    fn stub_entry(name: &str) -> ApiKeyEntry {
+        ApiKeyEntry {
+            id: format!("id-{name}"),
+            name: name.to_string(),
+            key: format!("sk-a2a-{name}"),
+            enabled: true,
+            created_at: 0,
+            expires_at: None,
+            allowed_providers: Vec::new(),
+            allowed_accounts: Vec::new(),
+            allowed_routing_groups: Vec::new(),
+            allowed_models: Vec::new(),
+            list_modes: KeyListModes::default(),
+            usage_limit: None,
+            max_concurrent: None,
+            key_unreadable: false,
+        }
+    }
+
+    #[test]
+    fn next_cloned_name_increments_and_avoids_suffix_stacking() {
+        let existing = vec![stub_entry("主力")];
+        assert_eq!(next_cloned_name("主力", &existing), "主力-1");
+
+        let existing = vec![stub_entry("主力"), stub_entry("主力-1")];
+        assert_eq!(next_cloned_name("主力", &existing), "主力-2");
+        assert_eq!(next_cloned_name("主力-1", &existing), "主力-2");
+
+        let existing = vec![stub_entry("gpt-4")];
+        assert_eq!(next_cloned_name("gpt-4", &existing), "gpt-4-1");
+
+        let existing = vec![stub_entry("gpt-4"), stub_entry("gpt-4-1")];
+        assert_eq!(next_cloned_name("gpt-4-1", &existing), "gpt-4-2");
+
+        let existing = vec![stub_entry("")];
+        assert_eq!(next_cloned_name("", &existing), "Key-1");
+    }
+
+    #[test]
+    fn generate_produces_csprng_prefixed_hex_and_unique_values() {
+        let a = generate();
+        let b = generate();
+        assert_ne!(a, b);
+        let hex_a = a.strip_prefix("sk-a2a-").expect("应带 sk-a2a- 前缀");
+        assert_eq!(hex_a.len(), 32);
+        assert!(hex_a.bytes().all(|c| c.is_ascii_hexdigit()));
+        assert!(validate_custom_key(&a).is_ok());
+    }
+
+    #[test]
+    fn validate_custom_key_enforces_length_and_strength() {
+        assert!(validate_custom_key("short-1234").is_err());
+        assert!(validate_custom_key(&"a".repeat(257)).is_err());
+        assert!(validate_custom_key("sk-a2a-has space 123456").is_err());
+        assert!(validate_custom_key("sk-a2a-line\nbreak12345").is_err());
+        assert!(validate_custom_key("sk-a2a-aaaaaaaaaaaaaaaa").is_err());
+        assert!(validate_custom_key("sk-a2a-1212121212121212").is_err());
+        assert!(validate_custom_key("sk-abcdefghijklmnop").is_err());
+        assert!(validate_custom_key("sk-zyxwvutsrqponmlk").is_err());
+        assert!(validate_custom_key("password12345678").is_err());
+        assert!(validate_custom_key("sk-admin-20260101").is_err());
+        assert!(validate_custom_key("sk-testtesttesttest").is_err());
+        assert!(validate_custom_key("sk-a2a-1234567890123456").is_err());
+        assert!(validate_custom_key("sk-scope-group-only-01").is_ok());
+        assert!(validate_custom_key("my-prod-key-9x2p-7m4q").is_ok());
+    }
+
+    #[test]
+    fn entry_for_key_matches_in_constant_time_and_skips_unusable() {
+        let mut raw = Map::new();
+        raw.insert(
+            KEY_API_KEYS.to_string(),
+            json!([
+                { "id": "k1", "name": "disabled", "key": "sk-disabled-key-9x2p", "enabled": false },
+                { "id": "k2", "name": "active", "key": "sk-active-key-7m4q-z8", "enabled": true }
+            ]),
+        );
+        assert!(entry_for_key_from(&raw, "sk-disabled-key-9x2p").is_none());
+        assert_eq!(
+            entry_for_key_from(&raw, "sk-active-key-7m4q-z8")
+                .map(|e| e.id),
+            Some("k2".to_string())
+        );
+        assert!(entry_for_key_from(&raw, "sk-wrong-key-7m4q-z8").is_none());
+    }
 }

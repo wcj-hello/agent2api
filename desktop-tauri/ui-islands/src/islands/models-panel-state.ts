@@ -29,7 +29,7 @@ import { t } from '../i18n'
 /* ─── 类型 ───────────────────────────────────── */
 
 export type Align = 'left' | 'center' | 'right'
-type ColumnDecl = { key: string; label?: string; desc?: string; visible?: boolean; locked?: boolean; align?: Align }
+type ColumnDecl = { key: string; label?: string; desc?: string; visible?: boolean; locked?: boolean; align?: Align; legacyAlign?: Align }
 export type ColumnView = ColumnDecl & { align?: Align }
 type ColSettingsHandle = { apply<C extends { key: string }>(columns: C[]): (C & { align: Align })[] }
 type ColSettingsSpec = {
@@ -79,7 +79,7 @@ export type SharedWindow = {
   workbuddyDesktop?: {
     getModelManage(): Promise<ManageView | null | undefined>
     addModelMapping(
-      alias: string, target: string, provider: string, reasoning?: string, enabled?: boolean, create?: boolean,
+      alias: string, target: string, provider: string, reasoning?: string, enabled?: boolean, create?: boolean, ownedBy?: string,
     ): Promise<ManageView | null | undefined>
     removeModelMapping(alias: string, target: string, provider: string): Promise<ManageView | null | undefined>
     addCustomModel(provider: string, id: string): Promise<ManageView | null | undefined>
@@ -247,19 +247,20 @@ export function visibilityOf(model: ManageModel): 'visible' | 'hidden' | 'undecl
  * 列的 key 用表格里既有的 `data-col`（table-columns.js 的列宽登记与表头 th 同名）。
  * 方案 A 精简 6 列默认视图（选择 / 上游模型 / 成本 / 规格与能力 / 模型映射 / 操作），
  * 倍率 / 可见性 / 来源默认折叠进成本列与名称异常微标，用户可在列设置里随时单独展开。
- * schemaVersion 升至 2，自动把老用户的 10 列缓存迁移到精简默认配置。
+ * schemaVersion 升至 3，新增「行为指纹」列并自动迁移老用户的列缓存。
  */
-const COLUMNS_SCHEMA_VERSION = 2
+const COLUMNS_SCHEMA_VERSION = 3
 
 const COLUMNS: ColumnDecl[] = [
   { key: 'check', label: t('选择'), align: 'center' },
-  { key: 'model', label: t('上游模型'), desc: t('模型 ID、名称与非默认状态标'), locked: true },
-  { key: 'rate', label: t('倍率'), desc: t('单独展开积分倍率（默认已并入成本列）'), visible: false },
-  { key: 'pricing', label: t('成本'), desc: t('单价、计价来源与积分倍率') },
-  { key: 'visibility', label: t('可见性'), desc: t('官方是否展示（不展示默认已在名称旁标注）'), visible: false },
-  { key: 'source', label: t('来源'), desc: t('远程 / 内置 / 手动（非远程默认已在名称旁标注）'), visible: false },
-  { key: 'spec', label: t('规格与能力'), desc: t('上下文窗口、最大输出与四项能力') },
-  { key: 'alias', label: t('模型映射'), desc: t('对外名称、开关与思考等级') },
+  { key: 'model', label: t('上游模型'), locked: true },
+  { key: 'fingerprint', label: t('行为指纹'), align: 'center', legacyAlign: 'left' },
+  { key: 'rate', label: t('倍率'), align: 'center', legacyAlign: 'left', visible: false },
+  { key: 'pricing', label: t('成本'), align: 'center', legacyAlign: 'left' },
+  { key: 'visibility', label: t('可见性'), align: 'center', legacyAlign: 'left', visible: false },
+  { key: 'source', label: t('来源'), align: 'center', legacyAlign: 'left', visible: false },
+  { key: 'spec', label: t('规格与能力'), align: 'center', legacyAlign: 'left' },
+  { key: 'alias', label: t('模型映射') },
   { key: 'act', label: t('操作'), align: 'right', locked: true },
 ]
 
@@ -807,7 +808,7 @@ export function addMappingError(provider: string, alias: string, target: string)
 
 /** 开关 / 新增 / 改一条绑定（alias == target 时即该模型的默认绑定） */
 export async function writeBinding(
-  provider: string, alias: string, target: string, change: { reasoning?: string; enabled?: boolean; create?: boolean },
+  provider: string, alias: string, target: string, change: { reasoning?: string; ownedBy?: string; enabled?: boolean; create?: boolean },
 ): Promise<unknown> {
   if (change.create) {
     const error = addMappingError(provider, alias, target)
@@ -816,7 +817,7 @@ export async function writeBinding(
   if (customSource.isCustom(provider)) return customSource.setBinding(provider, alias, target, { ...change, create: change.create ?? false })
   const api = shared().workbuddyDesktop
   if (!api) throw new Error(t('后端桥不可用'))
-  return enqueueWrite(() => api.addModelMapping(alias, target, provider, change.reasoning, change.enabled, change.create ?? false))
+  return enqueueWrite(() => api.addModelMapping(alias, target, provider, change.reasoning, change.enabled, change.create ?? false, change.ownedBy))
 }
 
 export async function writeRemoveMapping(provider: string, alias: string, target: string): Promise<unknown> {
@@ -826,10 +827,15 @@ export async function writeRemoveMapping(provider: string, alias: string, target
   return enqueueWrite(() => api.removeModelMapping(alias, target, provider))
 }
 
-export async function writeAddModel(provider: string, id: string, protocol?: string): Promise<unknown> {
+export async function writeAddModel(
+  provider: string,
+  id: string,
+  protocol?: string,
+  imagesEditStyle?: string,
+): Promise<unknown> {
   const error = addModelError(provider, id)
   if (error) throw new Error(error)
-  if (customSource.isCustom(provider)) return customSource.addModel(provider, id, protocol)
+  if (customSource.isCustom(provider)) return customSource.addModel(provider, id, protocol, imagesEditStyle)
   const api = shared().workbuddyDesktop
   if (!api) throw new Error(t('后端桥不可用'))
   return enqueueWrite(() => api.addCustomModel(provider, id))
@@ -838,6 +844,15 @@ export async function writeAddModel(provider: string, id: string, protocol?: str
 export async function writeModelProtocol(provider: string, id: string, protocol: string | null): Promise<unknown> {
   if (!customSource.isCustom(provider)) throw new Error(t('仅自定义提供商支持按模型设置请求协议'))
   return customSource.setModelProtocol(provider, id, protocol)
+}
+
+export async function writeModelImagesEditStyle(
+  provider: string,
+  id: string,
+  imagesEditStyle: string | null,
+): Promise<unknown> {
+  if (!customSource.isCustom(provider)) throw new Error(t('仅自定义提供商支持按模型设置图片编辑格式'))
+  return customSource.setModelImagesEditStyle(provider, id, imagesEditStyle)
 }
 
 export async function writeRemoveModel(provider: string, id: string): Promise<unknown> {
@@ -896,15 +911,45 @@ export function rowEnabled(model: ManageModel): boolean {
   return bindingsOf(model).some(binding => binding.enabled !== false)
 }
 
-/**
- * 某一行的全部绑定（照抄 OmniProxy 的映射 chips）：默认绑定（alias == target）由模型行现造，
- * 其余按 target + 提供商匹配。同一对外名在多家出现是主备关系，所以每行的 chips 只属于自己
- * 那行（带 provider 精确匹配；旧版全局条目 provider 缺失，对任何家都命中）。
- */
+/** 某一行的全部绑定：用目标模型建 O(1) 索引，避免筛选/排序/渲染时重复 O(N×M) 扫描。 */
+let cachedMappingsSource: ManageMapping[] | null = null
+let cachedMappingsByTarget = new Map<string, ManageMapping[]>()
+
+function mappingsForTarget(target: string): ManageMapping[] {
+  const list = mappings()
+  if (list !== cachedMappingsSource) {
+    cachedMappingsSource = list
+    const next = new Map<string, ManageMapping[]>()
+    for (const item of list) {
+      const key = norm(item.target)
+      const bucket = next.get(key)
+      if (bucket) bucket.push(item)
+      else next.set(key, [item])
+    }
+    cachedMappingsByTarget = next
+  }
+  return cachedMappingsByTarget.get(norm(target)) || []
+}
+
+let cachedModelsSource: ManageModel[] | null = null
+let cachedModelsByKey = new Map<string, ManageModel>()
+
+export function modelLookup(providerId: string, id: string): ManageModel | undefined {
+  const list = models()
+  if (list !== cachedModelsSource) {
+    cachedModelsSource = list
+    const next = new Map<string, ManageModel>()
+    for (const item of list) {
+      next.set(`${norm(item.provider)}\u0000${norm(item.id)}`, item)
+    }
+    cachedModelsByKey = next
+  }
+  return cachedModelsByKey.get(`${norm(providerId)}\u0000${norm(id)}`)
+}
+
 export function bindingsOf(model: ManageModel): Binding[] {
   const provider = model.provider || ''
-  const matched = mappings().filter(mapping => same(mapping.target, model.id)
-    && (!mapping.provider || same(mapping.provider, provider)))
+  const matched = mappingsForTarget(model.id).filter(mapping => !mapping.provider || same(mapping.provider, provider))
   const unique = new Map<string, ManageMapping>()
   for (const binding of matched) {
     const key = String(binding.alias).trim()
@@ -974,12 +1019,16 @@ export function setSourceFilter(next: string): void {
   saveFilters({ source: value })
 }
 
+let searchSaveTimer: ReturnType<typeof setTimeout> | undefined
+
 export function setSearch(next: string): void {
   filtersTouched = true
   patch({ search: next })
-  // 各敲一个字写一次 localStorage，量小无感（搜索框是受控的：整张表跟着搜索词重画，
-  // 与旧实现每敲一个字 innerHTML 重画一次同一量级）
-  saveFilters({ search: next })
+  if (searchSaveTimer) clearTimeout(searchSaveTimer)
+  searchSaveTimer = setTimeout(() => {
+    searchSaveTimer = undefined
+    saveFilters({ search: next })
+  }, 250)
 }
 
 /**
@@ -1149,6 +1198,18 @@ declare global {
  */
 export function levelOf(alias: unknown, target: unknown, provider: unknown): string {
   return reasoningOf(alias, target, provider)
+}
+
+export function ownedByOf(alias: unknown, target: unknown, provider: unknown): string {
+  const a = String(alias ?? '')
+  const tId = String(target ?? '').toLowerCase()
+  const p = String(provider ?? '').toLowerCase()
+  const hit = mappings().find(item =>
+    String(item.alias ?? '') === a
+    && String(item.target ?? '').toLowerCase() === tId
+    && String(item.provider ?? '').toLowerCase() === p,
+  ) as { ownedBy?: unknown } | undefined
+  return typeof hit?.ownedBy === 'string' ? hit.ownedBy.trim() : ''
 }
 
 /**

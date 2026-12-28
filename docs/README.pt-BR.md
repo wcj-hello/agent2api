@@ -25,8 +25,8 @@ O Agent2API é um **gateway de roteamento de IA com gerenciamento de clientes Ag
 - 🔌 **APIs de modelos unificadas** — OpenAI Chat / Responses / Images, Anthropic Messages e catálogo unificado; Raccoon, Loomy, ModelScope, WorkBuddy e Doubao Work geram imagens, e Raccoon, Loomy, ModelScope e WorkBuddy também editam imagens de referência. Ambos os recursos estão disponíveis como ferramentas do assistente de IA
 - 🧭 **Roteamento de IA** — modelos, prioridade de contas, balanceamento, afinidade de sessão e failover
 - 🤖 **Gerenciamento de clientes Agent** — vários perfis, importação de configurações, prévia de gravação e alternância de serviços
-- 🧩 **Extensões por plugins** — provedores adicionais são instalados e atualizados separadamente, sem misturar regiões ou cotas. Os antigos pacotes básicos agora incluem conversa, login oficial, renovação gerenciada e benefícios do CodeArts; conversa, continuação de ferramentas, entrada de imagens e vínculo local autorizado do CatPaw; conversa, respostas assíncronas, upload/geração de imagens, login, importação local, check-in e recompensas do Doubao Work; e tarefas de conversa, ferramentas, login e check-in diário separados para MonkeyCode China/Internacional. Tarefas MonkeyCode e leitura de credenciais locais exigem autorização explícita. O login gerenciado do Kiro e a renovação do Cline Free após registro explícito continuam disponíveis. Essas implementações ainda não foram validadas com contas reais.
-- 🧰 **Emulação de ferramentas web** — a camada comum do gateway converte ferramentas, histórico e resultados para modelos declarados de Zhipu Qingyan, DeepSeek Web e Tabbit. Ativada por padrão e pode ser desligada. Não é suporte web nativo e ainda não foi validada com contas reais.
+- 🧩 **Extensões por plugins** — provedores adicionais, tarefas agendadas e coletores de uso são instalados e atualizados sob demanda como plugins independentes, mantendo regiões e cotas isoladas; ações sensíveis como leitura de credenciais locais ou tarefas automatizadas exigem autorização explícita
+- 🧰 **Emulação de ferramentas web** — uma camada adaptadora integrada ao gateway oferece chamadas de ferramentas e retorno de resultados compatíveis com protocolos padrão para modelos web suportados; ativada por padrão e configurável sob demanda
 - 🛡️ **Proxies de saída** — saídas do pool de proxies para contas e tarefas de atualização
 - 🔑 **Segurança do gateway** — chaves com escopo, verificação humana no painel e recusa de modelos sem chave configurada
 - 📊 **Relatórios** — volume, sucesso, tokens, acerto de cache e mapa de calor de 365 dias
@@ -35,7 +35,7 @@ O Agent2API é um **gateway de roteamento de IA com gerenciamento de clientes Ag
 
 ## ❤️ Patrocinadores
 
-Agradecemos à Beichen API, à IPWO e à ProxyLane por patrocinarem este projeto.
+Agradecemos à Beichen API e à IPWO por patrocinarem este projeto.
 
 <table>
 <tr>
@@ -45,10 +45,6 @@ Agradecemos à Beichen API, à IPWO e à ProxyLane por patrocinarem este projeto
 <tr>
 <td width="180" align="center"><a href="https://www.ipwo.net/?code=LQW28BAYK"><img src="../desktop-tauri/ui/assets/sponsors/ipwo.png" alt="IPWO" width="140" /><br /><strong>IPs residenciais IPWO</strong></a></td>
 <td><strong>Planos de proxies residenciais dinâmicos, estáticos e ilimitados.</strong><br />A IPWO oferece IPs residenciais em várias regiões, com seleção por país e cidade e suporte a HTTP(S) / SOCKS5. Adicione o endereço recebido na página "Proxy de rede" do Agent2API para usar com contas e rotas de serviço.<br /><br /><a href="https://www.ipwo.net/?code=LQW28BAYK"><strong>Ver planos / Obter IPs residenciais ↗</strong></a></td>
-</tr>
-<tr>
-<td width="180" align="center"><a href="https://proxylane.dev/zh-cn/isp-proxies?utm_source=agent2api&utm_medium=partnership&utm_campaign=agent2api_202610&utm_content=github_readme"><picture><source media="(prefers-color-scheme: dark)" srcset="../assets/proxylane-logo-for-dark-bg.png" /><img src="../assets/proxylane-logo-for-light-bg.png" alt="ProxyLane" width="140" /></picture><br /><strong>ProxyLane IP Estático</strong></a></td>
-<td><strong>Proxies residenciais estáticos ISP dedicados para contas de IA.</strong><br />Os IPs vêm de operadoras de banda larga residenciais reais, com pontuação de fraude baixa no Scamalytics; cada IP é dedicado a você com tráfego ilimitado, a partir de $3.90. Adicione uma saída por conta na página "Proxy de rede" do Agent2API e use o código <code>AGENT2API25</code> para 25% de desconto na primeira compra.<br /><br /><a href="https://proxylane.dev/zh-cn/isp-proxies?utm_source=agent2api&utm_medium=partnership&utm_campaign=agent2api_202610&utm_content=github_readme"><strong>Ver planos / Obter IPs estáticos ↗</strong></a></td>
 </tr>
 </table>
 

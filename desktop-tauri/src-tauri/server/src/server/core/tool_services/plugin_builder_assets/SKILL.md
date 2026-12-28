@@ -1,9 +1,9 @@
 ---
 name: agent2api-plugin-builder
-description: Guide for building, packaging, testing, and publishing Agent2API third-party plugins across all three sandboxed plugin types: Provider Plugins (Agent & Web standalone WASM), Scheduled Task Plugins (QuickJS-NG single-file JS), and Local Usage Collector Plugins (offline read-only WASM). Use whenever the user wants to create, modify, debug, package, or publish an Agent2API plugin, provider adapter, check-in/keep-alive task script, or local client usage collector.
+description: "Guide for building, packaging, testing, and publishing Agent2API third-party plugins across all three sandboxed plugin types: Provider Plugins (Agent & Web standalone WASM), Scheduled Task Plugins (QuickJS-NG single-file JS), and Local Usage Collector Plugins (offline read-only WASM). Use whenever the user wants to create, modify, debug, package, or publish an Agent2API plugin, provider adapter, check-in/keep-alive task script, or local client usage collector."
 metadata:
   author: Agent2API
-  version: "1.0.4"
+  version: "1.0.15"
 ---
 
 # Agent2API Plugin Builder
@@ -28,13 +28,14 @@ If the user only wants to connect a standard OpenAI / Anthropic / Gemini API-key
 
 1. **No WASI in WASM plugins**: Provider and Collector WASM binaries must target `wasm32-unknown-unknown` with zero `wasi_snapshot_preview1` / `wasi:*` imports.
 2. **Exact least-privilege permissions**:
-   - Provider plugins: `wasm.json` `origins` accepts **exact** `https://host[:port]` origins only — no wildcards (`*`), no paths, no query strings, no credentials.
+   - Provider plugins: `wasm.json` `origins` accepts **exact** `https://host[:port]` origins and **constrained single-label subdomain wildcards** (`https://*.<registrable-domain>`, default port 443 only; no multi-level subdomains, no bare-domain match, no public suffixes or shared multi-tenant cloud/hosting domains, no paths, query strings, or credentials; direct connections still block private/loopback IPs and never follow redirects).
    - Collector plugins: **strictly offline and read-only** — zero network capabilities, only the 4 permitted capabilities (`collector.fs.v1`, `collector.sqlite.v1`, `clock.v1`, `runtime.platform.v1`), and at least one `allowed_roots` entry.
-   - Task plugins: declare `permissions.domains` and `permissions.notify`; mark every password/cookie/token field with `"secret": true`.
+   - Task plugins: declare `permissions.domains`, `permissions.notify`, and (if using interactive CAPTCHA prompts) `permissions.captcha`; mark every password/cookie/token field with `"secret": true`.
 3. **No custom frontend bundles**: Never ship a `ui/` directory or `pack.json.ui` in provider or collector plugins. Agent2API renders declared login forms and task forms natively on desktop, web, and mobile.
 4. **Honest verification status**: Keep `"verified": false` in `wasm.json` until verified end-to-end against real live accounts. Compiling or packaging alone does not equal live verification.
 5. **Never bypass anti-bot/CAPTCHA or spoof official identity**: Surface upstream restrictions or interactive verification to the user through host login interactions instead of spoofing prompts or bypassing checks.
 6. **Protect local user data during testing**: When running a local `agent2api-server` for smoke tests, always isolate with a temporary `AGENT2API_PROXY_HOME`, temporary `AGENT2API_PROXY_PORT`, and `AGENT2API_HOST=127.0.0.1` so the user's production `~/.agent2api` database is never touched.
+7. **Host version declarations & strict `wasm.json`**: All three plugin types support optional `minAppVersion` / `min_app_version` in `pack.json` (and in the `@agent2api-task-plugin` header for tasks) to guide older hosts to upgrade cleanly. **Never add unsupported top-level fields to `wasm.json`** — `wasm.json` enforces `deny_unknown_fields` on every release.
 
 ## 3. Standard Development Workflow
 
@@ -55,7 +56,7 @@ Provider, Scheduled Task, and Usage Collector plugins all share the three third-
 1. Host a **Public**, non-archived GitHub repository tagged with topic **`agent2api-plugin`**.
 2. Put required manifests at the **repository root**:
    - **Provider (`agent` / `web`)**: `pack.json` (`protocol: 1`) + `wasm.json` (`abi: 1`), release asset `*-wasm32-unknown-unknown.zip` (≤ 24 MiB).
-   - **Local Collector (`local_collector`)**: `pack.json` (`protocol: 1`, `"category": "local_collector"`) + `wasm.json` (`abi: 1`, zero `origins`, only the 4 read-only caps, non-empty `allowed_roots`), release asset `*-wasm32-unknown-unknown.zip` (≤ 16 MiB, ≤ 128 entries).
+   - **Local Collector (`local_collector`)**: `pack.json` (`protocol: 1`, `"category": "local_collector"`, required `"collector": { "id", "name" }`) + `wasm.json` (`abi: 1`, zero `origins`, only the 4 read-only caps, non-empty `allowed_roots`), release asset `*-wasm32-unknown-unknown.zip` (≤ 16 MiB, ≤ 128 entries).
    - **Scheduled Task (`scheduled_task`)**: `pack.json` (`"category": "scheduled_task"`, `"target": "task-script"`) + `script.js` (or `plugin.js`) with `@agent2api-task-plugin` header whose `id` and `version` match `pack.json`, release asset **`*-task-script.zip`** (≤ 2 MiB, ≤ 128 entries; standalone `.js` repos without a release `.zip` are not auto-indexed).
 3. Publish a formal GitHub Release (not Draft / not Prerelease) attaching the matching ZIP asset (and optional `.sha256`).
 4. Do not reuse official plugin ID prefixes or collide with already indexed IDs.
@@ -86,6 +87,7 @@ Serve a static JSON file over public HTTPS (no localhost/private IPs) supporting
       "homepage": "https://github.com/owner/my-awesome-provider",
       "version": "0.1.0",
       "tag": "v0.1.0",
+      "minAppVersion": "3.7.6",
       "prerelease": false,
       "publishedAt": "2026-12-03T00:00:00Z",
       "notes": "Initial release",
@@ -103,9 +105,10 @@ Serve a static JSON file over public HTTPS (no localhost/private IPs) supporting
 ```
 
 - For `"scheduled_task"`, use `"target": "task-script"` in `asset` (or `platforms`) pointing to `*-task-script.zip`, plus `"domains"`, `"notify"`, `"fieldsCount"`, `"actionsCount"`, `"statusFieldsCount"`.
-- For `"local_collector"`, use `"category": "local_collector"`, `"target": "wasm32-unknown-unknown"`, zero `"origins"`, valid read-only `"requires"`, and `"allowedRoots"`.
+- For `"local_collector"`, use `"category": "local_collector"`, `"collector": { "id", "name" }`, `"target": "wasm32-unknown-unknown"`, zero `"origins"`, valid read-only `"requires"`, and `"allowedRoots"`.
+- Optional per-release compatibility metadata (`abi`, `requires`, `minAppVersion` / `min_app_version`) may be attached on each `releases[]` item (falling back to top-level fields) so older hosts pick the highest compatible release or display an "Upgrade App" badge instead of failing download or showing a global catalog error.
 
-**Compatibility & Migration (effective after `3.6.2-beta.2`)**: Existing `schemaVersion: 1` custom sources and existing third-party provider plugins continue working with no changes; legacy clients stay on provider-only `community-wasm.json` (`schemaVersion: 1`), while newer clients read `community-plugins.json` (`schemaVersion: 2`). Scheduled task and collector repositories only need root `pack.json` (plus `wasm.json` for collectors) and a formal release ZIP + topic `agent2api-plugin` to join community discovery.
+**Compatibility & Migration (effective after `3.7.6`, Skill `1.0.15`)**: Optional `min_app_version` / `minAppVersion` on `pack.json` / task headers and per-release `abi` / `requires` / `minAppVersion` catalog prechecks are 100% backward-compatible — existing plugins require no changes. Existing `schemaVersion: 1` custom sources continue working with no changes; legacy clients stay on provider-only `community-wasm.json` (`schemaVersion: 1`), while newer clients read `community-plugins.json` (`schemaVersion: 2`).
 
 ### Option D: Official Reference Repositories
 - Agent providers & `agent2api-wasm-sdk`: https://github.com/ProvidersPlugin/Agent2Providers

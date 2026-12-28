@@ -1,8 +1,7 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   fetchAccounts,
   fetchCustomProviders,
-  fetchUsageSnapshot,
   queryAccounts,
   refreshExpiringAccounts,
   setAccountEnabled,
@@ -10,12 +9,19 @@ import {
   type AccountQueryCounts,
   type AccountQueryGroup,
   type AccountStatusFilter,
-  type UsageRow,
 } from '../core/api'
 import { formatRelativeTime, providerDisplayName, syncProviderLabels } from '../core/format'
 import { t } from '../core/i18n'
 import { serverIdentity } from '../core/servers'
-import { usageDisplayOf } from '../core/usage'
+import { parseMobileQuota, supportsAccountUsage } from '../core/usage-model'
+import {
+  cancelAllUsageQueries,
+  queryBatchUsage,
+  setUsageSettledHandler,
+  syncUsageSnapshot,
+  useUsageClock,
+  useUsageStore,
+} from '../core/usage-controller'
 import { store, useStore } from '../core/store'
 import {
   CommonScaffold,
@@ -23,19 +29,50 @@ import {
   EmptyBlock,
   RecordCard,
   SearchField,
-  SectionHeader,
   TonalChip,
   TonalIconButton,
 } from '../ui/components'
 import { GlyphIcon, ProviderAvatar } from '../ui/icons'
+import { usageTaskPending } from '../../../ui-shared/usage-query-task'
 import {
   AccountsFilterSheet,
   activeAdvancedFilterCount,
   DEFAULT_ACCOUNT_FILTERS,
   type AccountFilters,
 } from './AccountsFilterSheet'
+import {
+  AccountQuotaSection,
+  BatchQuotaBanner,
+  GroupQuotaHeader,
+} from './MobileQuotaCard'
 
 const PAGE_SIZE = 50
+const COLLAPSED_PROVIDERS_KEY = 'agent2api.mobile.accounts.collapsed'
+
+function loadCollapsedProviders(): Set<string> {
+  try {
+    const raw = localStorage.getItem(COLLAPSED_PROVIDERS_KEY)
+    if (!raw) return new Set()
+    const parsed = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return new Set()
+    return new Set(
+      parsed
+        .filter((item): item is string => typeof item === 'string')
+        .map(item => item.trim())
+        .filter(Boolean),
+    )
+  } catch {
+    return new Set()
+  }
+}
+
+function persistCollapsedProviders(next: ReadonlySet<string>): void {
+  try {
+    localStorage.setItem(COLLAPSED_PROVIDERS_KEY, JSON.stringify([...next]))
+  } catch {
+    /* ignore storage failures in private browsing */
+  }
+}
 
 const QUICK_FILTERS: ReadonlyArray<{ id: AccountStatusFilter; label: string }> = [
   { id: 'all', label: '全部' },
@@ -84,39 +121,48 @@ export function AccountsView() {
   const [currentByProvider, setCurrentByProvider] = useState<Record<string, string | null>>(
     () => session?.accounts?.currentAccountIds || {},
   )
-  const [usageMap, setUsageMap] = useState<Record<string, UsageRow>>({})
+  const usageState = useUsageStore()
   const [keyword, setKeyword] = useState('')
   const [filters, setFilters] = useState<AccountFilters>(DEFAULT_ACCOUNT_FILTERS)
   const [filterOpen, setFilterOpen] = useState(false)
+  const [collapsed, setCollapsed] = useState<Set<string>>(() => loadCollapsedProviders())
+  const [expandingProviders, setExpandingProviders] = useState<Set<string>>(() => new Set())
+  const customLabelsRef = useRef<Map<string, string>>(new Map())
+  const querySeqRef = useRef(0)
   const [busyId, setBusyId] = useState<string | null>(null)
   const [refreshingTokens, setRefreshingTokens] = useState(false)
   const [matchedTotal, setMatchedTotal] = useState<number | null>(null)
   const [loadingMore, setLoadingMore] = useState(false)
 
+  const collapsedLower = useMemo(
+    () => new Set([...collapsed].map(item => item.toLowerCase())),
+    [collapsed],
+  )
+  const collapsedList = useMemo(() => [...collapsed].sort(), [collapsed])
+  const collapsedKey = collapsedList.join(',')
+
   const queryPayload = (offset: number) => ({
     q: keyword.trim() || undefined,
     status: filters.status,
     providers: filters.providers.length ? filters.providers : undefined,
+    collapsed: collapsedList.length ? collapsedList : undefined,
     expiry: filters.expiry,
     usage: filters.usage,
     offset,
     pageSize: PAGE_SIZE,
   })
 
-  const loadAccounts = async (signal?: AbortSignal) => {
+  const loadAccounts = async (signal?: AbortSignal, clearedExpanding?: ReadonlySet<string>) => {
     const id = serverIdentity()
     if (!server?.base) return
+    const seq = ++querySeqRef.current
     try {
-      const [qRes, customRes] = await Promise.all([
-        queryAccounts(queryPayload(0), signal).catch(() => null),
-        fetchCustomProviders(signal).catch(() => null),
-      ])
+      const qRes = await queryAccounts(queryPayload(0), signal).catch(() => null)
       const baseRes = qRes?.accounts ? null : await fetchAccounts(signal).catch(() => null)
-      if (serverIdentity() !== id) return
+      if (serverIdentity() !== id || seq !== querySeqRef.current) return
       if (qRes?.providers) syncProviderLabels(qRes.providers)
       if (baseRes?.providers) syncProviderLabels(baseRes.providers)
       if (session?.accounts?.providers) syncProviderLabels(session.accounts.providers)
-      if (customRes?.providers) syncProviderLabels(customRes.providers)
       if (qRes?.accounts) {
         setAccounts(qRes.accounts)
         setMatchedTotal(
@@ -140,23 +186,20 @@ export function AccountsView() {
         } else {
           setCounts(null)
         }
-        const labelById = new Map<string, string>()
+        const labelById = new Map<string, string>(customLabelsRef.current)
         for (const p of session?.accounts?.providers || []) {
           if (p.id && p.label) labelById.set(p.id.toLowerCase(), p.label)
         }
         for (const p of qRes.providers || []) {
           if (p.id && p.label) labelById.set(p.id.toLowerCase(), p.label)
         }
-        for (const p of customRes?.providers || []) {
-          const pname = p.label || p.name
-          if (p.id && pname) labelById.set(p.id.toLowerCase(), pname)
-        }
         setGroups(
           (qRes.groups || []).map(g => {
-            const gid = (g.id || g.provider || '').toLowerCase()
+            const rawId = (g.id || g.provider || '').trim()
+            const gid = rawId.toLowerCase()
             return {
               ...g,
-              label: g.label || labelById.get(gid) || providerDisplayName(gid),
+              label: g.label || labelById.get(gid) || providerDisplayName(rawId),
             }
           }),
         )
@@ -171,6 +214,16 @@ export function AccountsView() {
       }
     } catch {
       /* handled by store or fallback to session */
+    } finally {
+      if (!signal?.aborted && seq === querySeqRef.current) {
+        setExpandingProviders(prev => {
+          if (prev.size === 0) return prev
+          if (!clearedExpanding) return new Set()
+          const next = new Set(prev)
+          for (const key of clearedExpanding) next.delete(key)
+          return next.size === prev.size ? prev : next
+        })
+      }
     }
   }
 
@@ -203,21 +256,95 @@ export function AccountsView() {
     }
   }, [session, accounts.length, counts])
 
+  // 余额快照与自定义提供商标签仅随服务器或手动刷新拉取，避免折叠/展开单个分组时额外发请求
   useEffect(() => {
+    if (!server?.base) return
     const controller = new AbortController()
-    void loadAccounts(controller.signal)
-    fetchUsageSnapshot(controller.signal)
-      .then(snap => {
-        const next: Record<string, UsageRow> = {}
-        for (const row of snap.results || []) {
-          if (row.id) next[row.id] = row
+    const id = serverIdentity()
+    void syncUsageSnapshot({ signal: controller.signal, forceFull: true })
+    fetchCustomProviders(controller.signal)
+      .then(customRes => {
+        if (serverIdentity() !== id) return
+        if (!customRes?.providers) return
+        syncProviderLabels(customRes.providers)
+        const nextLabels = new Map<string, string>()
+        for (const p of customRes.providers) {
+          const pname = p.label || p.name
+          if (p.id && pname) nextLabels.set(p.id.toLowerCase(), pname)
         }
-        setUsageMap(next)
+        customLabelsRef.current = nextLabels
+        if (nextLabels.size > 0) {
+          setGroups(prev => prev.map(g => {
+            const rawId = (g.id || g.provider || '').trim()
+            const customLabel = nextLabels.get(rawId.toLowerCase())
+            return customLabel && !g.label ? { ...g, label: customLabel } : g
+          }))
+        }
       })
       .catch(() => {})
     return () => controller.abort()
+  }, [revision, server?.base])
+
+  useEffect(() => {
+    const controller = new AbortController()
+    void loadAccounts(controller.signal, new Set(expandingProviders))
+    return () => controller.abort()
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [revision, server?.base, keyword, filters])
+  }, [revision, server?.base, keyword, filters, collapsedKey])
+
+  // 额度查询任务完成后自动刷新分组汇总与筛选计数
+  const loadAccountsRef = useRef(loadAccounts)
+  loadAccountsRef.current = loadAccounts
+  useEffect(() => {
+    setUsageSettledHandler(() => {
+      void loadAccountsRef.current()
+    })
+    return () => setUsageSettledHandler(null)
+  }, [])
+
+  const accountFeatures = session?.accountFeatures
+  const hasPendingUsage = useMemo(
+    () => Object.values(usageState.tasks).some(usageTaskPending),
+    [usageState.tasks],
+  )
+  const startingAllUsage = usageState.startingKeys.includes('batch:*')
+  const hasVisibleCountdowns = useMemo(
+    () => accounts.some(acc => {
+      const row = usageState.rows[acc.id]
+      if (!row) return false
+      return parseMobileQuota(row, usageState.dailyBurn[acc.id]).hasLiveCountdown
+    }),
+    [accounts, usageState.rows, usageState.dailyBurn],
+  )
+  const quotaNow = useUsageClock(
+    hasPendingUsage || hasVisibleCountdowns,
+    hasPendingUsage ? 1_000 : 30_000,
+  )
+
+  const queryableIdsByProvider = useMemo(() => {
+    const byId = new Map<string, Account>()
+    for (const acc of session?.accounts?.accounts || []) {
+      if (acc.id) byId.set(acc.id, acc)
+    }
+    for (const acc of accounts) {
+      if (acc.id) byId.set(acc.id, acc)
+    }
+    const map = new Map<string, string[]>()
+    for (const acc of byId.values()) {
+      if (acc.available === false || !supportsAccountUsage(acc, accountFeatures)) continue
+      const key = (acc.provider || 'other').trim().toLowerCase()
+      const list = map.get(key)
+      if (list) list.push(acc.id)
+      else map.set(key, [acc.id])
+    }
+    return map
+  }, [session?.accounts?.accounts, accounts, accountFeatures])
+
+  const totalQueryableCount = useMemo(() => {
+    let n = 0
+    for (const ids of queryableIdsByProvider.values()) n += ids.length
+    return n
+  }, [queryableIdsByProvider])
 
   const [breakerNow, setBreakerNow] = useState(() => Date.now())
   const hasActiveBreaker = useMemo(
@@ -256,16 +383,132 @@ export function AccountsView() {
     })
   }, [accounts, counts, keyword, filters])
 
-  const grouped = useMemo(() => {
-    const map = new Map<string, Account[]>()
+  const visibleGroups = useMemo<Array<{
+    provider: string
+    label?: string
+    group?: AccountQueryGroup
+    list: Account[]
+    matchedCount: number
+    isCollapsed: boolean
+  }>>(() => {
+    const byProvider = new Map<string, Account[]>()
     for (const acc of filtered) {
       const key = (acc.provider || 'other').toLowerCase()
-      const list = map.get(key) || []
+      const list = byProvider.get(key) || []
       list.push(acc)
-      map.set(key, list)
+      byProvider.set(key, list)
     }
-    return Array.from(map.entries())
-  }, [filtered])
+
+    if (groups.length > 0) {
+      const result: Array<{
+        provider: string
+        label?: string
+        group?: AccountQueryGroup
+        list: Account[]
+        matchedCount: number
+        isCollapsed: boolean
+      }> = []
+      const seen = new Set<string>()
+      for (const g of groups) {
+        const rawProvider = (g.provider || g.id || '').trim()
+        const providerKey = rawProvider.toLowerCase()
+        if (!providerKey || seen.has(providerKey)) continue
+        const list = byProvider.get(providerKey) || []
+        const matchedCount = typeof g.matched === 'number' ? g.matched : list.length
+        const isCollapsed = collapsedLower.has(providerKey)
+        const isExpanding = expandingProviders.has(providerKey)
+        if (matchedCount === 0 && list.length === 0) continue
+        if (list.length === 0 && !isCollapsed && !isExpanding) continue
+        seen.add(providerKey)
+        result.push({
+          provider: rawProvider,
+          label: g.label,
+          group: g,
+          list,
+          matchedCount: Math.max(matchedCount, list.length),
+          isCollapsed,
+        })
+      }
+      for (const [providerKey, list] of byProvider.entries()) {
+        if (seen.has(providerKey)) continue
+        const rawProvider = (list[0]?.provider || providerKey).trim() || providerKey
+        result.push({
+          provider: rawProvider,
+          list,
+          matchedCount: list.length,
+          isCollapsed: collapsedLower.has(providerKey),
+        })
+      }
+      return result
+    }
+
+    return Array.from(byProvider.entries()).map(([providerKey, list]) => ({
+      provider: (list[0]?.provider || providerKey).trim() || providerKey,
+      list,
+      matchedCount: list.length,
+      isCollapsed: collapsedLower.has(providerKey),
+    }))
+  }, [filtered, groups, collapsedLower, expandingProviders])
+
+  const allGroupProviders = useMemo(() => {
+    if (groups.length > 0) {
+      const seen = new Set<string>()
+      const list: string[] = []
+      for (const g of groups) {
+        const rawProvider = (g.provider || g.id || '').trim()
+        const providerKey = rawProvider.toLowerCase()
+        const count = g.total ?? g.count ?? g.matched ?? 0
+        if (!providerKey || count <= 0 || seen.has(providerKey)) continue
+        seen.add(providerKey)
+        list.push(rawProvider)
+      }
+      return list
+    }
+    const seen = new Set<string>()
+    const list: string[] = []
+    for (const acc of accounts) {
+      const rawProvider = (acc.provider || 'other').trim() || 'other'
+      const providerKey = rawProvider.toLowerCase()
+      if (seen.has(providerKey)) continue
+      seen.add(providerKey)
+      list.push(rawProvider)
+    }
+    return list
+  }, [groups, accounts])
+
+  const allCollapsed =
+    allGroupProviders.length > 0 && allGroupProviders.every(provider => collapsedLower.has(provider.toLowerCase()))
+
+  const handleToggleGroup = (provider: string) => {
+    const raw = provider.trim()
+    const key = raw.toLowerCase()
+    const wasCollapsed = collapsedLower.has(key)
+    const next = new Set([...collapsed].filter(item => item.toLowerCase() !== key))
+    if (!wasCollapsed) next.add(raw)
+    persistCollapsedProviders(next)
+    if (wasCollapsed) {
+      setExpandingProviders(prev => {
+        const updated = new Set(prev)
+        updated.add(key)
+        return updated
+      })
+    }
+    setCollapsed(next)
+  }
+
+  const handleToggleAllCollapsed = () => {
+    if (allGroupProviders.length === 0) return
+    const targetKeys = new Set(allGroupProviders.map(item => item.toLowerCase()))
+    const next = new Set([...collapsed].filter(item => !targetKeys.has(item.toLowerCase())))
+    if (allCollapsed) {
+      setExpandingProviders(new Set(targetKeys))
+    } else {
+      for (const provider of allGroupProviders) next.add(provider)
+      setExpandingProviders(new Set())
+    }
+    persistCollapsedProviders(next)
+    setCollapsed(next)
+  }
 
   const handleToggle = async (acc: Account, next: boolean) => {
     setBusyId(acc.id)
@@ -301,14 +544,6 @@ export function AccountsView() {
 
   const advCount = activeAdvancedFilterCount(filters)
   const totalCount = counts?.status?.all ?? accounts.length
-  const groupMatchedMap = useMemo(() => {
-    const map = new Map<string, number>()
-    for (const g of groups) {
-      const gid = (g.id || g.provider || '').toLowerCase()
-      if (gid && typeof g.matched === 'number') map.set(gid, g.matched)
-    }
-    return map
-  }, [groups])
   const hasMore = matchedTotal !== null && accounts.length < matchedTotal
 
   const stickyHeader = (
@@ -336,6 +571,18 @@ export function AccountsView() {
             )
           })}
         </div>
+        {allGroupProviders.length > 0 ? (
+          <button
+            type='button'
+            className={`fc-filter-pill ${allCollapsed ? 'is-active' : ''}`}
+            style={{ flex: 'none' }}
+            title={allCollapsed ? t('展开全部分组') : t('折叠全部分组（只留组头）')}
+            onClick={handleToggleAllCollapsed}
+          >
+            <GlyphIcon name={allCollapsed ? 'chevron-down' : 'chevron-right'} size={14} />
+            <span>{allCollapsed ? t('展开') : t('折叠')}</span>
+          </button>
+        ) : null}
         <button
           type='button'
           className={`fc-filter-pill ${advCount > 0 ? 'is-active' : ''}`}
@@ -347,6 +594,18 @@ export function AccountsView() {
           {advCount > 0 ? <span className='fc-filter-badge'>{advCount}</span> : null}
         </button>
       </div>
+      <BatchQuotaBanner
+        batch={usageState.batch}
+        tasks={usageState.tasks}
+        rows={usageState.rows}
+        onlyFailedActive={filters.usage === 'failed'}
+        onToggleOnlyFailed={() =>
+          setFilters(prev => ({
+            ...prev,
+            usage: prev.usage === 'failed' ? 'all' : 'failed',
+          }))
+        }
+      />
     </>
   )
 
@@ -358,6 +617,17 @@ export function AccountsView() {
       stickyHeader={stickyHeader}
       actions={
         <>
+          <TonalIconButton
+            icon={hasPendingUsage ? 'stop' : 'gauge'}
+            primary={hasPendingUsage}
+            spinning={startingAllUsage}
+            disabled={startingAllUsage || (!hasPendingUsage && totalQueryableCount === 0)}
+            onClick={() => {
+              if (hasPendingUsage) void cancelAllUsageQueries()
+              else void queryBatchUsage(undefined, t('全部'))
+            }}
+            title={hasPendingUsage ? t('取消额度查询') : t('查询全部账号额度')}
+          />
           <TonalIconButton
             icon='calendar'
             onClick={() => store.setTab('checkin')}
@@ -378,7 +648,7 @@ export function AccountsView() {
         </>
       }
     >
-      {grouped.length === 0 ? (
+      {visibleGroups.length === 0 ? (
         <EmptyBlock
           icon='accounts'
           title={totalCount === 0 ? t('还没有添加任何账号') : t('没有匹配的账号')}
@@ -412,134 +682,151 @@ export function AccountsView() {
           }
         />
       ) : (
-        grouped.map(([provider, list]) => (
+        visibleGroups.map(({ provider, label, group, list, matchedCount, isCollapsed }) => {
+          const providerKey = provider.toLowerCase()
+          const groupQueryableIds = queryableIdsByProvider.get(providerKey) || []
+          let groupBusyCount = 0
+          for (const id of groupQueryableIds) {
+            if (usageTaskPending(usageState.tasks[id])) groupBusyCount++
+          }
+
+          return (
           <div
             key={provider}
             style={{ display: 'flex', flexDirection: 'column', gap: 10 }}
           >
-            <SectionHeader
-              title={providerDisplayName(provider)}
-              trailing={
-                <span style={{ fontSize: 12, color: 'var(--fc-text-tertiary)' }}>
-                  {hasMore && (groupMatchedMap.get(provider) ?? 0) > list.length
-                    ? t('{shown} / {total} 个', { shown: list.length, total: groupMatchedMap.get(provider) ?? list.length })
-                    : t('{n} 个', { n: list.length })}
-                </span>
-              }
+            <GroupQuotaHeader
+              provider={provider}
+              label={label}
+              group={group}
+              shownCount={list.length}
+              matchedCount={matchedCount}
+              hasMore={hasMore}
+              isCollapsed={isCollapsed}
+              queryableIds={groupQueryableIds}
+              busyCount={groupBusyCount}
+              onToggle={() => handleToggleGroup(provider)}
             />
-            {list.map(acc => {
-              const title = accountTitle(acc)
-              const enabled = acc.enabled !== false
-              const limited = isAccountRateLimited(acc)
-              const isPrimary =
-                currentId === acc.id ||
-                (acc.provider ? currentByProvider[acc.provider] === acc.id : false)
-              const usage = usageMap[acc.id]
-              const usageDisplay = usage ? usageDisplayOf(usage) : null
-              const usageText = usageDisplay?.summary || ''
-              const usageTone = usageDisplay?.tone === 'danger'
-                ? 'danger'
-                : usageDisplay?.tone === 'warning'
-                  ? 'warning'
-                  : usageDisplay?.tone === 'ok'
-                    ? 'primary'
-                    : 'neutral'
-              const expiresAt = acc.accessTokenExpiresAt || acc.tokenExpiresAt || acc.expiresAt
+            {!isCollapsed
+              ? list.map(acc => {
+                  const title = accountTitle(acc)
+                  const enabled = acc.enabled !== false
+                  const limited = isAccountRateLimited(acc)
+                  const isPrimary =
+                    currentId === acc.id ||
+                    (acc.provider ? currentByProvider[acc.provider] === acc.id : false)
+                  const usageRow = usageState.rows[acc.id]
+                  const usageTask = usageState.tasks[acc.id]
+                  const usageStarting = usageState.startingKeys.includes(`single:${acc.id}`)
+                  const accSupportsUsage = supportsAccountUsage(acc, accountFeatures)
+                  const expiresAt = acc.accessTokenExpiresAt || acc.tokenExpiresAt || acc.expiresAt
 
-              return (
-                <RecordCard
-                  key={acc.id}
-                  onClick={() => store.openSheet({ kind: 'account-detail', account: acc })}
-                >
-                  <div
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: 12,
-                    }}
-                  >
-                    <div
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: 12,
-                        minWidth: 0,
-                        flex: 1,
-                      }}
+                  return (
+                    <RecordCard
+                      key={acc.id}
+                      onClick={() => store.openSheet({ kind: 'account-detail', account: acc })}
                     >
-                      <ProviderAvatar provider={acc.provider} size={40} />
-                      <div style={{ minWidth: 0, flex: 1 }}>
+                      <div
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 12,
+                        }}
+                      >
                         <div
                           style={{
-                            fontSize: 15,
-                            fontWeight: 700,
-                            color: 'var(--fc-text)',
-                            overflow: 'hidden',
-                            textOverflow: 'ellipsis',
-                            whiteSpace: 'nowrap',
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: 12,
+                            minWidth: 0,
+                            flex: 1,
                           }}
                         >
-                          {title}
+                          <ProviderAvatar provider={acc.provider} size={40} />
+                          <div style={{ minWidth: 0, flex: 1 }}>
+                            <div
+                              style={{
+                                fontSize: 15,
+                                fontWeight: 700,
+                                color: 'var(--fc-text)',
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                whiteSpace: 'nowrap',
+                              }}
+                            >
+                              {title}
+                            </div>
+                            <div
+                              style={{
+                                fontSize: 12,
+                                color: 'var(--fc-text-secondary)',
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                whiteSpace: 'nowrap',
+                                marginTop: 2,
+                              }}
+                            >
+                              {acc.email && acc.email !== title
+                                ? acc.email
+                                : providerDisplayName(acc.provider)}
+                              {acc.editionLabel ? ` · ${acc.editionLabel}` : ''}
+                            </div>
+                          </div>
                         </div>
-                        <div
-                          style={{
-                            fontSize: 12,
-                            color: 'var(--fc-text-secondary)',
-                            overflow: 'hidden',
-                            textOverflow: 'ellipsis',
-                            whiteSpace: 'nowrap',
-                            marginTop: 2,
-                          }}
-                        >
-                          {acc.email && acc.email !== title
-                            ? acc.email
-                            : providerDisplayName(acc.provider)}
-                          {acc.editionLabel ? ` · ${acc.editionLabel}` : ''}
-                        </div>
+
+                        <CommonSwitch
+                          checked={enabled}
+                          disabled={busyId === acc.id}
+                          onChange={next => void handleToggle(acc, next)}
+                        />
                       </div>
-                    </div>
 
-                    <CommonSwitch
-                      checked={enabled}
-                      disabled={busyId === acc.id}
-                      onChange={next => void handleToggle(acc, next)}
-                    />
-                  </div>
+                      <div
+                        style={{
+                          display: 'flex',
+                          flexWrap: 'wrap',
+                          alignItems: 'center',
+                          gap: 6,
+                        }}
+                      >
+                        {isPrimary ? <TonalChip tone='primary'>首选</TonalChip> : null}
+                        {(() => {
+                          const breakerUntil = Number(acc.breakerUntil) || 0
+                          const breakerRemaining = breakerUntil > breakerNow
+                            ? Math.max(1, Math.ceil((breakerUntil - breakerNow) / 1000))
+                            : 0
+                          if (acc.needsRelogin) return <TonalChip tone='danger'>需重新登录</TonalChip>
+                          if (breakerRemaining > 0) {
+                            return <TonalChip tone='warning'>{t('熔断中 · 剩余 {seconds} 秒', { seconds: breakerRemaining })}</TonalChip>
+                          }
+                          if (isAccountBalancePaused(acc)) return <TonalChip tone='warning'>{t('余额不足暂停')}</TonalChip>
+                          if (limited) return <TonalChip tone='warning'>限流冷却中</TonalChip>
+                          if (enabled) return <TonalChip tone='success'>就绪</TonalChip>
+                          return <TonalChip>已停用</TonalChip>
+                        })()}
+                        {expiresAt ? (
+                          <TonalChip>令牌 {formatRelativeTime(expiresAt)}</TonalChip>
+                        ) : null}
+                      </div>
 
-                  <div
-                    style={{
-                      display: 'flex',
-                      flexWrap: 'wrap',
-                      alignItems: 'center',
-                      gap: 6,
-                    }}
-                  >
-                    {isPrimary ? <TonalChip tone='primary'>首选</TonalChip> : null}
-                    {(() => {
-                      const breakerUntil = Number(acc.breakerUntil) || 0
-                      const breakerRemaining = breakerUntil > breakerNow
-                        ? Math.max(1, Math.ceil((breakerUntil - breakerNow) / 1000))
-                        : 0
-                      if (acc.needsRelogin) return <TonalChip tone='danger'>需重新登录</TonalChip>
-                      if (breakerRemaining > 0) {
-                        return <TonalChip tone='warning'>{t('熔断中 · 剩余 {seconds} 秒', { seconds: breakerRemaining })}</TonalChip>
-                      }
-                      if (isAccountBalancePaused(acc)) return <TonalChip tone='warning'>{t('余额不足暂停')}</TonalChip>
-                      if (limited) return <TonalChip tone='warning'>限流冷却中</TonalChip>
-                      if (enabled) return <TonalChip tone='success'>就绪</TonalChip>
-                      return <TonalChip>已停用</TonalChip>
-                    })()}
-                    {usageText ? <TonalChip tone={usageTone}>{usageText}</TonalChip> : null}
-                    {expiresAt ? (
-                      <TonalChip>令牌 {formatRelativeTime(expiresAt)}</TonalChip>
-                    ) : null}
-                  </div>
-                </RecordCard>
-              )
-            })}
+                      <AccountQuotaSection
+                        account={acc}
+                        row={usageRow}
+                        task={usageTask}
+                        allTasks={usageState.tasks}
+                        starting={usageStarting}
+                        dailyBurn={usageState.dailyBurn[acc.id]}
+                        supportsUsage={accSupportsUsage}
+                        now={quotaNow}
+                      />
+                    </RecordCard>
+                  )
+                })
+              : null}
           </div>
-        ))
+          )
+        })
       )}
 
       {hasMore ? (

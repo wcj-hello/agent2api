@@ -16,6 +16,93 @@ pub struct WireTarget {
     pub reasoning: Option<String>,
 }
 
+/// 当「供应商后缀模型名」开关开启时，优先按最后一道 `/` 拆解 `<模型名>/<供应商名或ID>`，
+/// 同时向后兼容旧版前缀格式 `<供应商名或ID>/<模型名>`。
+///
+/// - 开关关闭时直接返回 `None`（零开销、不改变既有行为）；
+/// - 优先按最后一道 `/` 拆分，保留模型名自身可能携带的 `/`（如 `deepseek-ai/DeepSeek-V3/小浣熊`）；
+/// - 若后缀未命中任何已知提供商，则回退按第一道 `/` 尝试匹配旧版前缀格式（如 `小浣熊/glm-4.6`）；
+/// - 同时兼容提供商的英文标识（`provider_id`）与中文显示名（`providers::label_of`）；
+/// - 两端均无法匹配任何已知提供商时返回 `None`，按普通模型名走原有路由，绝不误伤。
+pub fn split_provider_prefixed_model(model: &str) -> Option<(String, String)> {
+    if !crate::server::config::routing_settings().provider_prefixed_models {
+        return None;
+    }
+    let custom_list = custom_providers::shared_list();
+    split_provider_prefixed_model_with(model, &custom_list)
+}
+
+fn match_provider_token(token: &str, providers: &[(String, String)]) -> Option<String> {
+    let token = token.trim();
+    if token.is_empty() {
+        return None;
+    }
+    // 先匹配英文 provider_id，再匹配中文显示名
+    if let Some((id, _)) = providers.iter().find(|(id, _)| id.eq_ignore_ascii_case(token)) {
+        return Some(id.clone());
+    }
+    for (id, label) in providers {
+        let label = label.trim();
+        if !label.is_empty() && label.eq_ignore_ascii_case(token) {
+            return Some(id.clone());
+        }
+    }
+    None
+}
+
+fn split_provider_prefixed_model_from_providers(
+    model: &str,
+    providers: &[(String, String)],
+) -> Option<(String, String)> {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // 优先匹配后缀格式 `<模型名>/<供应商名或ID>`
+    if let Some((model_part, suffix)) = trimmed.rsplit_once('/') {
+        let model_part = model_part.trim();
+        let suffix = suffix.trim();
+        if !model_part.is_empty() && !suffix.is_empty() {
+            if let Some(matched) = match_provider_token(suffix, providers) {
+                return Some((matched, model_part.to_string()));
+            }
+        }
+    }
+    // 向后兼容旧版前缀格式 `<供应商名或ID>/<模型名>`
+    if let Some((prefix, rest)) = trimmed.split_once('/') {
+        let prefix = prefix.trim();
+        let rest = rest.trim();
+        if !prefix.is_empty() && !rest.is_empty() {
+            if let Some(matched) = match_provider_token(prefix, providers) {
+                return Some((matched, rest.to_string()));
+            }
+        }
+    }
+    None
+}
+
+fn split_provider_prefixed_model_with(model: &str, custom_list: &[Value]) -> Option<(String, String)> {
+    if !crate::server::config::routing_settings().provider_prefixed_models {
+        return None;
+    }
+    let mut all_ids = all_provider_ids();
+    for provider in custom_list {
+        if let Some(id) = provider.get("id").and_then(Value::as_str) {
+            if !id.is_empty() && !all_ids.iter().any(|existing| existing.eq_ignore_ascii_case(id)) {
+                all_ids.push(id.to_string());
+            }
+        }
+    }
+    let providers: Vec<(String, String)> = all_ids
+        .into_iter()
+        .map(|id| {
+            let label = super::super::label_of(&id);
+            (id, label)
+        })
+        .collect();
+    split_provider_prefixed_model_from_providers(model, &providers)
+}
+
 pub(crate) fn entry_id_in_manifest(manifest: &[Value], requested: &str) -> Option<String> {
     let requested = requested.trim();
     if requested.is_empty() {
@@ -93,6 +180,48 @@ pub(super) fn providers_for_model_with(
     if model.is_empty() {
         return Vec::new();
     }
+    if let Some((target_provider, inner_model)) = split_provider_prefixed_model_with(model, custom_list) {
+        if let Some((provider, items)) = manifests
+            .iter()
+            .find(|(provider, _)| provider.eq_ignore_ascii_case(&target_provider))
+        {
+            let declared = entry_id_in_manifest(items, &inner_model).is_some();
+            let mapped = rules.mappings.iter().any(|mapping| {
+                mapping.alias.eq_ignore_ascii_case(&inner_model)
+                    && mapping.provider.as_deref().map_or(true, |owner| owner.eq_ignore_ascii_case(provider))
+                    && entry_id_in_manifest(items, &mapping.target).is_some()
+            });
+            return if declared || mapped { vec![provider.clone()] } else { Vec::new() };
+        }
+        if let Some(provider) = custom_list.iter().find(|provider| {
+            provider
+                .get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| id.eq_ignore_ascii_case(&target_provider))
+        }) {
+            let declared = provider
+                .get("models")
+                .and_then(Value::as_array)
+                .is_some_and(|models| models.iter().any(|entry| model_id(entry).eq_ignore_ascii_case(&inner_model)));
+            let mapped = provider
+                .get("mappings")
+                .and_then(Value::as_array)
+                .is_some_and(|mappings| {
+                    mappings.iter().any(|mapping| {
+                        mapping
+                            .get("alias")
+                            .and_then(Value::as_str)
+                            .is_some_and(|alias| alias.eq_ignore_ascii_case(&inner_model))
+                    })
+                });
+            if declared || mapped {
+                if let Some(id) = provider.get("id").and_then(Value::as_str) {
+                    return vec![id.to_string()];
+                }
+            }
+        }
+        return Vec::new();
+    }
     let exact = manifests.iter().any(|(_, items)| {
         items.iter().any(|item| model_id(item).eq_ignore_ascii_case(model))
     });
@@ -131,6 +260,27 @@ pub(super) fn providers_for_model_with(
 
 /// 只返回有开启绑定的提供商，不把关闭的 ID 回落给默认提供商。
 pub fn forwarding_providers(model: &str) -> Vec<String> {
+    if let Some((target_provider, inner_model)) = split_provider_prefixed_model(model) {
+        if custom_providers::is_custom_provider_id(&target_provider) {
+            return custom_providers::carriers_of_model(&inner_model)
+                .into_iter()
+                .filter(|id| id.eq_ignore_ascii_case(&target_provider))
+                .collect();
+        }
+        let rules = model_rules::shared();
+        return if builtin_target(
+            &rules,
+            &target_provider,
+            &manifest_for_provider(&target_provider),
+            &inner_model,
+        )
+        .is_some()
+        {
+            vec![target_provider]
+        } else {
+            Vec::new()
+        };
+    }
     let rules = model_rules::shared();
     let mut result: Vec<_> = all_provider_ids().into_iter().filter(|provider| {
         builtin_target(&rules, provider, &manifest_for_provider(provider), model).is_some()
@@ -161,7 +311,10 @@ pub fn model_blocked_everywhere(model: &str) -> bool {
 }
 
 pub fn wire_target_for_provider(model: &str, provider_id: &str, _account: Option<&Value>) -> WireTarget {
-    let requested = model.trim();
+    let stripped = split_provider_prefixed_model(model)
+        .filter(|(target_provider, _)| target_provider.eq_ignore_ascii_case(provider_id))
+        .map(|(_, inner)| inner);
+    let requested = stripped.as_deref().unwrap_or(model).trim();
     // 自定义提供商在自己的转发模块解析一次，避免把别名提前改写后丢失其等级绑定。
     let resolved = if custom_providers::is_custom_provider_id(provider_id) {
         None
@@ -169,6 +322,26 @@ pub fn wire_target_for_provider(model: &str, provider_id: &str, _account: Option
         builtin_target(&model_rules::shared(), provider_id, &manifest_for_provider(provider_id), requested)
     };
     resolved.unwrap_or_else(|| WireTarget { model: requested.to_string(), reasoning: None })
+}
+
+/// 路由分组已选定上游目标模型时的直接解析（不经别名重定向）：
+/// 保留模型清单中的精确大小写，并继承该默认模型在模型管理中绑定的思考等级。
+pub fn direct_wire_target_for_provider(model: &str, provider_id: &str) -> WireTarget {
+    let requested = model.trim();
+    if requested.is_empty() || custom_providers::is_custom_provider_id(provider_id) {
+        return WireTarget { model: requested.to_string(), reasoning: None };
+    }
+    let rules = model_rules::shared();
+    let manifest = manifest_for_provider(provider_id);
+    let id = manifest
+        .iter()
+        .find(|entry| model_id(entry).eq_ignore_ascii_case(requested))
+        .map(model_id)
+        .unwrap_or_else(|| requested.to_string());
+    let reasoning = rules
+        .binding(provider_id, &id, &id)
+        .and_then(|mapping| mapping.reasoning.clone());
+    WireTarget { model: id, reasoning }
 }
 
 /// 某一家实际会收到的上游模型真名（内置 / 插件与自定义提供商统一口径，供提示词规则与命中测试使用）。
@@ -195,6 +368,8 @@ pub fn default_model_catalog() -> Vec<Value> {
             if !id.is_empty()
                 && !super::super::images::model_is_image(&entry)
                 && !super::super::embeddings::model_is_embedding(&entry)
+                && !super::super::speech::model_is_speech(&entry)
+                && !super::super::transcription::model_is_transcription(&entry)
                 && !super::super::rerank::model_is_rerank(&entry)
                 && !super::super::decisions::model_is_decision(&entry)
                 && rules.default_enabled(&provider, &id)
@@ -237,6 +412,8 @@ impl ChatRoutingIndex {
                 if !key.is_empty() && seen_ids.insert(key.clone()) {
                     if super::super::images::model_is_image(entry)
                         || super::super::embeddings::model_is_embedding(entry)
+                        || super::super::speech::model_is_speech(entry)
+                        || super::super::transcription::model_is_transcription(entry)
                         || super::super::rerank::model_is_rerank(entry)
                         || super::super::decisions::model_is_decision(entry)
                     {
@@ -320,8 +497,11 @@ impl ChatRoutingIndex {
                 }
                 let protocol = custom_providers::effective_protocol_of_provider(&provider, Some(&name));
                 if protocol == custom_providers::PROTOCOL_IMAGES
+                    || protocol == custom_providers::PROTOCOL_IMAGES_EDITS
                     || protocol == custom_providers::PROTOCOL_EMBEDDINGS
                     || protocol == custom_providers::PROTOCOL_RERANK
+                    || custom_providers::is_speech_protocol(&protocol)
+                    || custom_providers::is_transcription_protocol(&protocol)
                     || super::super::decisions::is_decision_protocol(&protocol)
                 {
                     continue;
@@ -340,5 +520,59 @@ impl ChatRoutingIndex {
     pub fn eligible_providers(&self, model: &str) -> &[String] {
         let key = model.trim().to_ascii_lowercase();
         self.by_model.get(&key).map(Vec::as_slice).unwrap_or(&[])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_providers() -> Vec<(String, String)> {
+        vec![
+            ("raccoon".to_string(), "小浣熊".to_string()),
+            ("zhipu".to_string(), "智谱".to_string()),
+        ]
+    }
+
+    #[test]
+    fn parses_suffix_format_for_label_and_id() {
+        let providers = sample_providers();
+        assert_eq!(
+            split_provider_prefixed_model_from_providers("glm-4.6/小浣熊", &providers),
+            Some(("raccoon".to_string(), "glm-4.6".to_string()))
+        );
+        assert_eq!(
+            split_provider_prefixed_model_from_providers("glm-4.6/raccoon", &providers),
+            Some(("raccoon".to_string(), "glm-4.6".to_string()))
+        );
+        assert_eq!(
+            split_provider_prefixed_model_from_providers("deepseek-ai/DeepSeek-V3/小浣熊", &providers),
+            Some(("raccoon".to_string(), "deepseek-ai/DeepSeek-V3".to_string()))
+        );
+    }
+
+    #[test]
+    fn keeps_backward_compatibility_for_legacy_prefix_format() {
+        let providers = sample_providers();
+        assert_eq!(
+            split_provider_prefixed_model_from_providers("小浣熊/glm-4.6", &providers),
+            Some(("raccoon".to_string(), "glm-4.6".to_string()))
+        );
+        assert_eq!(
+            split_provider_prefixed_model_from_providers("raccoon/deepseek-ai/DeepSeek-V3", &providers),
+            Some(("raccoon".to_string(), "deepseek-ai/DeepSeek-V3".to_string()))
+        );
+    }
+
+    #[test]
+    fn ignores_unknown_provider_tokens_and_invalid_shapes() {
+        let providers = sample_providers();
+        assert_eq!(
+            split_provider_prefixed_model_from_providers("deepseek-ai/DeepSeek-V3", &providers),
+            None
+        );
+        assert_eq!(split_provider_prefixed_model_from_providers("glm-4.6", &providers), None);
+        assert_eq!(split_provider_prefixed_model_from_providers("/小浣熊", &providers), None);
+        assert_eq!(split_provider_prefixed_model_from_providers("glm-4.6/", &providers), None);
     }
 }

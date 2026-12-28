@@ -10,6 +10,7 @@
   - `.wasm` binary ≤ **16 MiB**
   - `wasm.json` `memory_mib`: **8–256** (default `128`; host may boost chat calls to `256`)
   - **Single message** between host and plugin, in all four directions (inbound request, plugin output, plugin→host call, host reply): **128 MiB**. The SDK reports this limit through the `a2a_message_limit` export, emitted automatically by `sdk::export_provider!`. Plugins built with an older SDK that lacks this export are still limited to **16 MiB** by the host.
+  - **Protocol conversion (`protocol.convert.v1`)**: `protocol.request` aligns with the plugin's active single-message limit (**128 MiB**, or **16 MiB** for older SDK builds, reserving 11 bytes for the reply envelope; `contract.limits.protocolRequestBytes`) and returns HTTP **413** / `plugin_request_too_large` when exceeded. Streaming `protocol.push` keeps its **4 MiB** per-chunk output cap (`protocolOutputBytes`).
   - **Per-call resource pool** for chunked bodies sent via `resources.v1`: **128 MiB**
   - **Runtime memory**: host floors are 128 MiB for ordinary calls and 256 MiB for chat calls, raised in proportion to the inbound message (8 MiB of memory per 1 MiB of message, capped at 1 GiB). The cap does not pre-allocate; send large bodies through `resources.v1` chunking instead of copying whole payloads in linear memory.
 - **ZIP root layout**: `pack.json`, `wasm.json`, `<entry>.wasm`, and optional `assets/` must sit directly at the ZIP root (do not nest inside an extra top-level folder).
@@ -39,12 +40,14 @@
     "wasm32-unknown-unknown": "myprovider.wasm"
   },
   "icons": "assets",
-  "homepage": "https://github.com/owner/repo"
+  "homepage": "https://github.com/owner/repo",
+  "min_app_version": "3.7.6"
 }
 ```
 
 - Set `"provider_category": "web"` for web-session / cookie-based providers (omit or `"agent"` for Agent CLI / IDE providers).
 - `id` must be lowercase alphanumeric + hyphens (`^[a-z0-9][a-z0-9-]*$`, ≤ 64 chars).
+- `min_app_version` (optional, alias `minAppVersion`): minimum Agent2API semver required to install/run this pack. Older hosts ignore unknown fields in `pack.json`, while hosts after `3.7.6` clearly prompt the user to upgrade the app. **Never put unsupported top-level fields in `wasm.json`** (`wasm.json` keeps strict `deny_unknown_fields`).
 
 ### `wasm.json`
 
@@ -71,20 +74,34 @@
 }
 ```
 
-- `origins`: exact `https://host[:port]` origins only (no `*`, no path, no query, no credentials, no localhost/private hosts).
+- `origins`: exact `https://host[:port]` origins or constrained single-label subdomain wildcards (`https://*.<registrable-domain>`, default port 443 only; no multi-level wildcards, no paths/queries/credentials, no reserved/local/public-suffix/shared multi-tenant hosting domains; direct connections block private/loopback IPs and redirects remain disabled).
+- `sanitize_rules` (optional, after `3.6.11`): static outbound keyword-replacement rules that apply **only** to this plugin's own provider (never affecting global rules or other providers). Up to **32** rules per plugin; `id` (1–64 ASCII `[A-Za-z0-9_-]`, unique within the plugin), `name` (1–128 chars), `enabled` (default `true`), `matchType` (`"literal"` or `"regex"`), `pattern` (1–1024 chars), `replacement` (0–1024 chars; empty string deletes matches), `repeat` (boolean; `true` only allowed for regex deletions), `roles` (optional subset of `system`/`developer`/`user`/`assistant`/`tool`/`function`). Users can toggle, edit, delete, or restore defaults in **Settings → Security → Keyword Replacement**, and user edits/deletions persist across plugin upgrades.
 - Keep `"verified": false` until live-account verification passes.
 
 ## 3. Common Host Capabilities (`requires`)
 
 | Capability | Purpose |
 | --- | --- |
-| `http.v1` / `http.timeout.v1` | Perform HTTP requests to allowlisted `origins` with timeout control |
+| `http.v1` / `http.timeout.v1` / `http.account-origin.v1` | Perform HTTP requests to allowlisted `origins` (or per-account `account_origin` declared in `wasm.json`) with timeout control |
+| `websocket.v1` | Open allowlisted WebSocket connections |
 | `accounts.cas.v1` / `accounts.identity.v1` | Atomic compare-and-swap (CAS) credential updates and account identity |
 | `chat.stream.v1` | Stream text, reasoning, tool calls, images, and usage to the gateway |
+| `protocol.convert.v1` | Convert OpenAI chat requests (`protocol.request`, aligned after `3.7.4` to the plugin's active single-message limit: 128 MiB / 16 MiB legacy, returning 413 `plugin_request_too_large` when exceeded) and stream responses (`protocol.open`/`push`/`close`, 4 MiB per-chunk output cap) |
 | `catalog.v1` / `catalog.accounts.v1` | Static/online model catalogs and per-account model buckets |
-| `login.forms.v1` / `login.interaction.v1` | Cross-platform login forms, OAuth callbacks, QR/CAPTCHA interactions |
-| `resources.v1` / `resources.inbound-images.v1` / `resources.fetch-public.v1` | Handle large payloads & images outside WASM linear memory (single message ≤ 128 MiB, per-call resource pool ≤ 128 MiB); fetch public image URLs without leaking account cookies or hitting private IPs |
-| `locks.v1` / `state.v1` / `clock.v1` / `random.v1` / `errors.v1` | Per-account locks, lightweight persisted state, clock, RNG, structured errors |
+| `login.forms.v1` / `login.interaction.v1` / `login.callback.v1` / `login.device.v1` / `login.sms.v1` | Cross-platform login forms, interactive steps (including universal QR via `text` / `imageDataUrl` / allowlisted `url`), gateway callbacks (`callback_url`, `callback_origin`, and path-bound `callback_url_with_flow` → `/api/session/login/wasm-callback/{flow}` after `3.6.8`), device code, and SMS login |
+| `login.captcha.aliyun.v1` / `login.captcha.geetest.v1` / `login.captcha.alicom4.v1` / `login.sms.alicom4.v1` | Cross-platform interactive CAPTCHA during login & SMS flows (Aliyun V2/V3, Geetest, Alicom4 with custom `captchaId`) |
+| `login.managed.v1` / `login.loopback.v1` | Sandboxed OAuth loopback callbacks via `wasm.json` `managed_login.custom_loopback_profiles` (up to 8 profiles; `127.0.0.1`/`localhost`; ports `0` or `1024–65535`; public HTTPS `authorization_origins`; after `3.6.8` supports `callback_method`, `require_state: false`, custom param names, chained callbacks up to 6 steps, and `allow_poll_completion: true`; after `3.7.5` raises limits to 16 ports / 48 authorization origins and replaces prefix bans with exact-match blocking of 6 legacy built-in profile IDs) |
+| `crypto.pow.v1` | After `3.7.5`: generic bounded PoW compute service (`crypto.pow.solve`) supporting `cap_sha256`, `sha256_prefix`, and `keccak256_match`/`deepseek_hash_v1` (max 4 concurrent, 60 s, 8,000,000 hashes, 2,000,000 difficulty) |
+| `login.webview-capture.v1` | After `3.7.5`: declarative desktop embedded WebView login capture via `wasm.json` `webview_capture` (no custom script; exact public HTTPS `target_origins` within `origins`, PSL-checked same-site `cookie_domains`, required cookies/localStorage keys all non-empty, `stable_ms` ≤ 10 s, optional `include_user_agent` and `allow_https_popups`; requires `login.forms.v1`) |
+| `desktop.credentials.declarative.v1` | After `3.7.5`: declarative read-only local desktop credential reader via `wasm.json` `desktop_credentials` (`json_file` with optional glob & dotted field projection, read-only `sqlite`, and `keyring`; symlink/sensitive-path blocked, optional `remote_snapshot: true`; requires `accounts.cas.v1` and `login.forms.v1`) |
+| `verification.claim.v1` / `verification.account.v1` | Interactive Aliyun V2/V3 CAPTCHA for check-in/claim flows (`claim.status`/`claim`/`checkin.claim`) and per-account/model-request CAPTCHA token pool (auto-wired into desktop, web, and mobile UIs) |
+| `resources.v1` / `resources.inbound-images.v1` / `resources.fetch-public.v1` | Handle large payloads & inbound chat images outside WASM linear memory (single message ≤ 128 MiB, per-call resource pool ≤ 128 MiB; open to all providers); fetch public image URLs without leaking account cookies or hitting private IPs |
+| `tasks.v1` / `desktop.launch.v1` | Register plugin-scoped scheduled background tasks; switch or launch local desktop/CLI credentials (`desktop_launch`) |
+| `runtime.platform.v1` / `runtime.install_root.v1` / `runtime.version.v1` / `request.context.v1` / `client_headers.v1` | Query host runtime metadata, per-request context, and safe client header metadata |
+| `locks.v1` / `state.v1` / `sessions.v1` / `settings.v1` / `settings.schema.v1` / `clock.v1` / `random.v1` / `errors.v1` | Per-account locks, persisted state/sessions, plugin settings UI, clock, RNG, structured errors |
+| Optional `admin.action`: `web-search.capabilities` / `web-search.search` / `web-fetch.fetch` | Expose account-based web search and/or batched web page fetching (fetch added after `3.7.5`, decoupled from `search`) without new `requires` flags; obeys `KeyScope` provider allowlists across Skill, REST, and MCP |
+
+> **Security redline (official-only)**: Capabilities such as `desktop.credentials.v1`, `resources.cookie-file.v1`, `antigravity.acp.v1`, vendor-private protocols, and hardware device IDs remain restricted to official providers and are rejected for third-party plugins.
 
 ## 4. Web Provider Specific Rules (`provider_category: "web"`)
 
@@ -164,6 +181,115 @@ cargo build --release --target wasm32-unknown-unknown
 Rename `target/wasm32-unknown-unknown/release/<crate>.wasm` to match `pack.json.entry["wasm32-unknown-unknown"]`, zip it together with `pack.json`, `wasm.json`, and `assets/` at ZIP root as `{id}-{version}-wasm32-unknown-unknown.zip`, and test via Agent2API **Plugins → More actions → Install from file**.
 
 ## 7. Protocol Change Log
+
+### After `3.7.6` — Optional `min_app_version`, Two-Phase Manifest Validation & Release-Level Compatibility Precheck
+
+- **What changed**:
+  - `pack.json` now accepts optional `"min_app_version"` (alias `"minAppVersion"`), checked before strict `wasm.json` deserialization.
+  - `wasm.json` validation now runs in two phases while keeping 32 KiB / UTF-8 / depth / duplicate-key / `deny_unknown_fields` security rules intact: (1) check `pack.json` `min_app_version`, top-level `abi`, and `requires` (DoS cap 256; retired caps prompt plugin update, unknown caps prompt app upgrade) **before** strict struct deserialization; (2) if strict deserialization fails, distinguish unknown top-level keys and nested unknown fields/variants as app-upgrade hints rather than "invalid format". **Do not add unsupported top-level fields to `wasm.json`**.
+  - Official and third-party catalogs now read optional per-release `abi`, `requires`, and `minAppVersion` (falling back to top-level fields), precheck provider `requires`, pick the highest compatible release within the selected channel (recording `latestIncompatibleVersion`), recompute compatibility on cache read, skip incompatible entries during background auto-update (logged as `skipped` / `"需升级主程序"`), block download before starting, and expose dedicated fields (`hostCompatible`, `upgradeAppRequired`, `missingCapabilities`, `compatibilityReason`) without setting `error: true`.
+- **Effective from**: First Agent2API host release after `3.7.6` (built-in Skill `1.0.15`).
+- **Compatibility & migration**:
+  - **Existing plugins**: 100% backward-compatible with no rebuild or manifest changes required (`protocol: 1` and `abi: 1` unchanged).
+  - **Older hosts (`<= 3.7.6`)**: Silently ignore unknown `min_app_version` in `pack.json`, and still enforce strict `wasm.json` fields and capability checks.
+
+### After `3.7.5` — Optional Account-Based Web Fetch on Provider Plugins (`web-search.capabilities` / `web-fetch.fetch`)
+
+- **What changed**:
+  - Extended the optional `admin.action` `"web-search.capabilities"` response (`{ "version": 1, ... }`) with `"fetch": true` and optional `"max_fetch_urls": 1..=10` (defaults to `10` when omitted or clamped to `1..=10`). Search and fetch are decoupled: plugins may declare `"search": true` only (legacy behavior, `max_query_chars` required `1..=16000`), `"fetch": true` only (`max_query_chars` omitted), or both.
+  - Added optional `admin.action` `"web-fetch.fetch"` invoked per bound account with `{ "urls": string[], "timeout_seconds": number }`. Host splits batches serially by `max_fetch_urls` per bound account (avoiding concurrent hits on one account), enforces `KeyScope` provider allowlists across Skill / REST (`/api/web-search/fetch`) / MCP, and supports dedicated fetch connection testing (`operation: "fetch"`).
+  - `"web-fetch.fetch"` returns `{ "pages": [{ "requestedUrl" | "requested_url"?, "url", "title"?, "content" | "markdown" | "text", "publishedDate" | "published_date"? }], "errors"?: [{ "url", "code"?, "message"? }] }`; host normalizes & clips page content (`MAX_FETCHED_CONTENT_LENGTH`), preserves input URL order, fills missing URLs as `no_results`, and maps upstream errors (`401` / `402` / `429` / `403` / `501` / `504` / `invalid_input` / `configuration`) cleanly.
+- **Effective from**: First Agent2API host release after `3.7.5` (built-in Skill `1.0.14`).
+- **Compatibility & migration**:
+  - **Existing plugins**: 100% backward-compatible with no rebuild or manifest changes required (`pack.json` `protocol: 1`, `wasm.json` `abi: 1`, and `requires` unchanged; plugins returning only `"search": true` automatically default `fetch` to `false`).
+  - **Plugins declaring `"fetch": true` on an older host (`<= 3.7.5`)**: Older hosts ignore `fetch` (requiring `"search": true` + `max_query_chars` to appear as a search source) and cannot select account plugins for Web Fetch — upgrade the Agent2API host first.
+
+### After `3.7.5` — Generic Host Foundations (`crypto.pow.v1`, `login.webview-capture.v1`, `desktop.credentials.declarative.v1`, Expanded `custom_loopback_profiles`)
+
+- **What changed**:
+  - **Generic PoW solver (`crypto.pow.v1` / `crypto.pow.solve`)**: Added a provider-agnostic bounded PoW service supporting `cap_sha256`, `sha256_prefix`, and `keccak256_match` (`deepseek_hash_v1` alias), capped at 4 concurrent solvers, 60 s, 8,000,000 hashes, and 2,000,000 difficulty. Legacy `crypto.deepseek-pow.v1` and `crypto.monkeycode-cap.v1` stay intact and now delegate to the shared solver.
+  - **Expanded `managed_login.custom_loopback_profiles`**: Replaced hardcoded vendor prefix bans with exact-match collision checks against the 6 legacy built-in profile IDs, raised `MAX_CUSTOM_PORTS` to 16 and `MAX_AUTHORIZATION_ORIGINS` to 48, and removed the `kiro`-only authorization origin cap.
+  - **Declarative desktop WebView login capture (`login.webview-capture.v1`)**: Added `wasm.json` `webview_capture` (requires `login.forms.v1`; exposed to desktop as `webviewCapture` in `login.start`). Validates exact public HTTPS `target_origins` inside manifest `origins`, PSL-checked same-site `cookie_domains` (no third-party SSO cookies), explicit `cookie_names` / `local_storage_keys`, all declared `required_cookies` / `required_storage_keys` present and non-empty, `stable_ms` debounce (≤ 10 s), optional `include_user_agent` and `allow_https_popups`, and zero plugin script execution.
+  - **Declarative read-only desktop credentials (`desktop.credentials.declarative.v1`)**: Added `wasm.json` `desktop_credentials` (requires `accounts.cas.v1` + `login.forms.v1`; invoked via `desktop.credentials.read` with `{}` or `{ "sourceId": "..." }`). Supports `json_file` (optional prefix/suffix glob and dotted field projection), read-only `sqlite`, and `keyring`, with sensitive-directory/keyring blacklists, symlink blocking, size limits, and optional `remote_snapshot: true`.
+  - **SDK helpers (`agent2api-wasm-sdk`)**: Added `sdk::pow`, `sdk::desktop_credentials`, and `sdk::webview_capture` wrappers matching the three capabilities above.
+- **Effective from**: First Agent2API host release after `3.7.5` (built-in Skill `1.0.13`).
+- **Compatibility & migration**:
+  - **Existing plugins**: 100% backward-compatible with no rebuild or manifest changes required (`protocol: 1`, `abi: 1`, and legacy capabilities/helpers remain unchanged).
+  - **Plugins adopting the new capabilities or expanded loopback limits on an older host (`<= 3.7.5`)**: Rejected at manifest validation — upgrade the Agent2API host first.
+
+### After `3.7.4` — `protocol.request` Limit Aligned with Channel Message Cap & Clear 413 / Resource Limit Diagnostics
+
+- **What changed**:
+  - Raised the host `protocol.request` input/output JSON size limit from the legacy hardcoded **4 MiB** to align with the plugin's active single-message channel cap (**128 MiB** for current SDK builds, **16 MiB** for legacy SDK builds without `a2a_message_limit`, reserving the 11-byte host reply envelope so results never fail during reply serialization). Exposed `"protocolRequestBytes": 128 MiB` alongside `"protocolOutputBytes": 4 MiB` in the `init` contract.
+  - Streaming response conversion (`protocol.push`) keeps its existing **4 MiB** per-chunk output guardrail and **64 MiB** total stream cap unchanged.
+  - Oversized `protocol.request` payloads now return `plugin_request_too_large` (mapped to HTTP **413** / `BadRequest` hard-stop with size, cap, and actionable hint) instead of `plugin_resource_limit` (HTTP **503**), preventing clients from treating size-limit rejections as transient errors and retrying repeatedly.
+  - Expanded host `plugin_resource_limit` pass-through so all known host limit messages (protocol streaming caps, resource pool caps, memory budget, inbound image limits, call count/state limits) surface verbatim, and ensured the fallback branch logs and preserves sanitized detail instead of silently swallowing the root cause.
+- **Effective from**: First Agent2API host release after `3.7.4` (built-in Skill `1.0.12`).
+- **Compatibility & migration**:
+  - **Existing plugins**: 100% backward-compatible with **no plugin rebuild or manifest changes required** (`pack.json` `protocol: 1`, `wasm.json` `abi: 1`, and `requires` unchanged). Plugins already built with the 128 MiB SDK immediately gain 128 MiB `protocol.request` headroom upon upgrading the host; older SDK plugins automatically gain 16 MiB (up from 4 MiB) and can rebuild against the latest `agent2api-wasm-sdk` to reach 128 MiB.
+  - **Plugins running on an older host (`<= 3.7.4`)**: Older hosts still enforce the legacy 4 MiB `protocol.request` cap and map it to 503 — upgrade the Agent2API host to unlock larger contexts.
+
+### After `3.7.3` — `desktop.launch.v1` `presence_file` Storage & Keyring Deletion
+
+- **What changed**:
+  - Extended `wasm.json` `desktop_launch.clients[].resources[].storage` with a new `"kind": "presence_file"` resource type (`{ "kind": "presence_file", "location": { "root", "path" } }`, allowed on both Windows and Linux under the same safe path allowlist, max 4 KiB). `desktop.launch.read` exposes a boolean (`true` if the marker file exists, `false` otherwise); `desktop.launch.prepare` accepts `true` (atomically create an empty marker file) or `false` (remove the marker file), with full encrypted backup and CAS rollback of original presence/bytes.
+  - Extended `"kind": "keyring"` `desktop.launch.prepare` changes to accept `null` in addition to a JSON object, enabling plugins to clear an alternate Windows Credential Manager slot during account switching while preserving encrypted backup and rollback.
+  - Updated `desktop_launch` contract metadata (`storage` now lists `["json_file", "sqlite", "keyring", "presence_file"]`) and paired `agent2api-wasm-antigravity` to clear Antigravity v2.41+ unified login session markers (`~/.gemini/antigravity-unified-session` and `gemini:antigravity-unified`) when switching accounts.
+- **Effective from**: First Agent2API host release after `3.7.3` (paired with updated `agent2api-wasm-antigravity` and built-in Skill `1.0.11`).
+- **Compatibility & migration**:
+  - **Existing plugins**: 100% backward-compatible (`pack.json` `protocol: 1`, `wasm.json` `abi: 1` unchanged); existing `json_file`, `sqlite`, and object-valued `keyring` declarations continue working with no changes.
+  - **Plugins declaring `"kind": "presence_file"` or passing `null` to `"kind": "keyring"` on an older host (`<= 3.7.3`)**: Rejected at manifest load time (`presence_file` unknown variant) or at credential-plan validation (`keyring` requires object) — upgrade the Agent2API host before installing or updating such plugins.
+
+### After `3.6.11` — Static Outbound Keyword Replacement Rules in `wasm.json` (`sanitize_rules`)
+
+- **What changed**:
+  - Added optional static `sanitize_rules` array in `wasm.json` (no extra `requires` capability needed; up to 32 rules per plugin, `pattern` / `replacement` up to 1024 chars each, same schema as `/api/sanitize` rules).
+  - Rules declared by a plugin are strictly scoped to that plugin's own provider only (applied after global rules if global rules also target this provider; disabled whenever the global Keyword Replacement switch is turned off).
+  - Users can inspect, toggle, edit, delete, or restore defaults per plugin under **Settings → Security → Keyword Replacement**; user edits and deletions are persisted by rule ID and are never overwritten by plugin upgrades or restarts, and are cleaned up automatically on uninstall.
+- **Effective from**: First Agent2API host release after `3.6.11` (built-in Skill `1.0.10`).
+- **Compatibility & migration**:
+  - **Existing plugins**: 100% backward-compatible; `pack.json` (`protocol: 1`) and `wasm.json` (`abi: 1`) remain unchanged and `sanitize_rules` defaults to `[]`.
+  - **Plugins declaring `sanitize_rules` on an older host (`<= 3.6.11`)**: Rejected at manifest load time because `wasm.json` uses strict field validation — upgrade the Agent2API host before installing plugins that declare `sanitize_rules`.
+
+### After `3.6.8` — Flexible Generic Web Auth Callbacks (`managed_login.custom_loopback_profiles` & `login.callback.v1`)
+
+- **What changed**:
+  - **Expanded `wasm.json` `managed_login.custom_loopback_profiles`** (up to 8 profiles; top-level `authorization_origins` may be omitted when only custom profiles are declared):
+    - `callback_method`: `"get"` (default) or `"post_form"` (CORS-pinned `POST application/x-www-form-urlencoded` + `OPTIONS` preflight restricted strictly to the profile's declared `authorization_origins`; requires `manualCallback: false`).
+    - `require_state` (default `true`; setting `false` requires ephemeral port `ports: [0]` for CSRF protection) and custom `state_param` (default `"state"`), `code_param` (default `"code"`), `redirect_in_query` (default `true`), `redirect_param` (default `"redirect_uri"`).
+    - `allow_poll_completion` (default `false`): when `true`, `login.poll` may atomically complete login once the browser step is published (supporting dual-channel loopback + upstream polling).
+  - **Chained multi-stage callbacks**: After consuming input via `login.input.take` inside `login.callback`, plugins may call `login.loopback.open` and `login.step.publish` to chain a subsequent browser or CAPTCHA step (up to 6 transitions per flow); unpublished leases are reclaimed automatically when a call finishes.
+  - **Path-bound gateway callback (`login.callback.v1`)**: Added `GET /api/session/login/wasm-callback/{flow}` alongside `/api/session/login/wasm-callback?state={flow}`, and injected `callback_url_with_flow` and `callback_origin` into `login.start` so providers whose upstream strips or rewrites `state` can still reuse the gateway's loopback port.
+  - **SDK (`agent2api-wasm-sdk`)**: Added `login::managed::publish_browser_with_options`, `CallbackInput`, and `take_callback_input`.
+- **Effective from**: First Agent2API host release after `3.6.8` (paired with updated `agent2api-wasm-sdk` and Skill `1.0.9`).
+- **Compatibility & migration**:
+  - **Existing plugins**: 100% backward-compatible (`protocol: 1`, `abi: 1`, all new fields optional with legacy defaults; existing `/api/session/login/wasm-callback?state=<flow>` unchanged).
+  - **Plugins using the new fields or path-bound callback on an older host (`<= 3.6.8`)**: Older hosts reject new `custom_loopback_profiles` keys at manifest load time and lack `/api/session/login/wasm-callback/{flow}` — upgrade the Agent2API host first.
+
+### After `3.6.6` — Broad Third-Party Capability Opening (CAPTCHA, Universal QR, Inbound Images, Verification Pool & Custom Loopback OAuth)
+
+- **What changed**:
+  - **Inbound chat image resources (`resources.inbound-images.v1`)**: Removed the `deepseek-web`-only restriction; any Agent or Web provider declaring `resources.v1` + `resources.inbound-images.v1` can receive inbound chat images as host resource handles outside WASM linear memory.
+  - **Universal QR code login (`login.interaction.v1`)**: Removed the `codar`-only and fixed-domain restriction on `qr` steps. Plugins can pass offline-rendered `text` (≤ 450 bytes), validated `imageDataUrl` (PNG/JPEG/WebP ≤ 128 KiB), or an HTTPS `url` matching `wasm.json` `origins` (retaining `mp.weixin.qq.com` compatibility).
+  - **Login & SMS CAPTCHA (`login.captcha.aliyun.v1`, `login.captcha.alicom4.v1`, `login.sms.alicom4.v1`)**: Decoupled `login.captcha.aliyun.v1` from `login.managed.v1` so any plugin with `login.managed.v1`, `login.interaction.v1`, or `login.sms.v1` can trigger Aliyun V2/V3 CAPTCHA across desktop, web, and mobile; removed `codar`-only and hardcoded `captchaId` checks on Alicom4. Updated `agent2api-wasm-sdk` `login` helpers (`AliyunCaptcha`, `Alicom4`, `Captcha`, `Qr`, `sms::Challenge::Aliyun`).
+  - **Account/model-request CAPTCHA token pool (`verification.account.v1`)**: Removed the `zcode`-only restriction. Any provider declaring `verification.account.v1` is automatically surfaced in `/api/session` (`accountVerificationProviders`), universal endpoints (`/api/verification/captcha`, `/api/accounts/{id}/verification/captcha-config`, keeping `/api/zcode/captcha` compatible), and desktop/web/mobile pool & account settings UIs (supporting V2/V3).
+  - **Sandboxed custom loopback OAuth (`login.managed.v1` + `login.loopback.v1`)**: Added `wasm.json` `managed_login.custom_loopback_profiles` (up to 4 profiles; `127.0.0.1`/`localhost`; ports `0` or `1024–65535`; public HTTPS `authorization_origins`; standard OAuth2 `code`+`state` validation) plus mobile UI support for managed login steps.
+  - **Formally documented already-open capabilities**: `verification.claim.v1` (check-in/claim Aliyun V2/V3 CAPTCHA), `login.sms.v1`, `login.device.v1`, `login.captcha.geetest.v1`, `login.callback.v1`, `tasks.v1`, `http.account-origin.v1`, `desktop.launch.v1`, `runtime.*`, and `request.context.v1`.
+- **Effective from**: First Agent2API host release after `3.6.6` (paired with updated `agent2api-wasm-sdk`).
+- **Compatibility & migration**:
+  - **Existing plugins**: 100% backward-compatible; no manifest or code changes required (`pack.json` `protocol: 1`, `wasm.json` `abi: 1` unchanged; legacy `codar` QR and `zcode` CAPTCHA routes remain supported).
+  - **Plugins using newly opened capabilities on an older host (`<= 3.6.6`)**: Older hosts reject newly relaxed capabilities (e.g. `resources.inbound-images.v1`, `login.captcha.alicom4.v1`, `verification.account.v1` on third-party IDs, `login.captcha.aliyun.v1` without `login.managed.v1`, or `managed_login.custom_loopback_profiles`) at manifest load time — upgrade the Agent2API host before installing such plugins.
+
+### After `3.6.6` — Constrained Single-Label Subdomain Wildcards in `wasm.json` `origins`
+
+- **What changed**:
+  - `wasm.json` `origins` now accepts constrained single-label subdomain wildcards of the form `https://*.<registrable-domain>` alongside exact `https://host[:port]` origins, unblocking providers whose primary gateway dynamically mints short-lived session endpoints on sibling subdomains (e.g. `https://*.qwenwork.ai` for `api1.qwenwork.ai`).
+  - Strict security guardrails enforced at manifest load time and runtime: default port 443 only; matches only a single DNS label (`api1.example.com`, never bare `example.com` or multi-level `a.b.example.com`); rejects reserved/local TLDs, common 2-level public suffixes (`com.cn`, `co.uk`, etc.), and shared multi-tenant hosting/cloud domains (`github.io`, `workers.dev`, `amazonaws.com`, `aliyuncs.com`, etc.); forbids overlap with `account_origin`; keeps HTTP redirects disabled; blocks loopback/private/link-local/reserved IPs on direct connections (while preserving explicit/system proxy remote DNS resolution and TUN FakeIP compatibility).
+  - Third-party catalog normalization and `#agent2api-plugin` community inspection now recognize the same constrained single-label subdomain syntax.
+- **Effective from**: First Agent2API host release after `3.6.6` (paired with updated `agent2api-wasm-qwenwork-intl` adding `chat-modes` catalog + MaaS session routing).
+- **Compatibility & migration**:
+  - **Existing plugins using exact `origins`**: 100% backward-compatible; no manifest or code changes required.
+  - **Plugins declaring `https://*.<domain>` on an older host (`<= 3.6.6`)**: Rejected by `wasm.json` manifest validation at load time — upgrade the Agent2API host before installing a plugin that declares single-label subdomain wildcards.
 
 ### After `3.6.2-beta.3` — `desktop.launch.v1` Linux `switch_only` Client & Remote Server Switching
 

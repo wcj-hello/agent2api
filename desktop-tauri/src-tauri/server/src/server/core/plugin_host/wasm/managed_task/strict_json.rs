@@ -11,7 +11,7 @@ use serde_json::Value;
 use super::types::MAX_JSON_DEPTH;
 
 #[derive(Clone, Copy)]
-pub(super) enum JsonError {
+pub(in crate::server::core::plugin_host::wasm) enum JsonError {
     TooLarge,
     Invalid,
 }
@@ -105,7 +105,7 @@ impl<'de> Visitor<'de> for Shape<'_> {
     }
 }
 
-pub(super) fn validate_detailed(bytes: &[u8], limit: usize) -> Result<(), StrictJsonError> {
+pub(in crate::server::core::plugin_host::wasm) fn validate_detailed(bytes: &[u8], limit: usize) -> Result<(), StrictJsonError> {
     validate_detailed_with_depth(bytes, limit, MAX_JSON_DEPTH)
 }
 
@@ -140,7 +140,7 @@ pub(super) fn validate_detailed_with_depth(
     deserializer.end().map_err(|_| StrictJsonError::Invalid)
 }
 
-pub(super) fn validate(bytes: &[u8], limit: usize) -> Result<(), JsonError> {
+pub(in crate::server::core::plugin_host::wasm) fn validate(bytes: &[u8], limit: usize) -> Result<(), JsonError> {
     validate_detailed(bytes, limit).map_err(|error| match error {
         StrictJsonError::TooLarge => JsonError::TooLarge,
         StrictJsonError::DepthExceeded
@@ -151,7 +151,7 @@ pub(super) fn validate(bytes: &[u8], limit: usize) -> Result<(), JsonError> {
 
 /// 只接受 JSON 对象，防止 serde 结构体默认也从数组按字段顺序反序列化。
 /// 本类型只是输入形状，不是任何信任/授权类型。
-pub(super) struct Object<T>(pub(super) T);
+pub(in crate::server::core::plugin_host::wasm) struct Object<T>(pub(in crate::server::core::plugin_host::wasm) T);
 
 impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
     fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -175,6 +175,10 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
 struct Envelope {
     #[serde(default)]
     code: Value,
+    #[serde(default)]
+    message: Value,
+    #[serde(default)]
+    msg: Value,
 }
 
 pub(super) fn code(bytes: &[u8]) -> Option<i64> {
@@ -183,4 +187,23 @@ pub(super) fn code(bytes: &[u8]) -> Option<i64> {
         .0
         .code
         .as_i64()
+}
+
+/// 从已通过严格 JSON 校验的响应里提取受控上游说明（去控制字符、限长 256 字、排除会话关键字）。
+pub(super) fn message(bytes: &[u8]) -> Option<String> {
+    let envelope = serde_json::from_slice::<Object<Envelope>>(bytes).ok()?.0;
+    let raw = [envelope.message, envelope.msg]
+        .into_iter()
+        .find_map(|value| value.as_str().map(str::to_string))?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains("monkeycode_ai_session") {
+        return None;
+    }
+    let clean: String = trimmed
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .take(256)
+        .collect();
+    let clean = clean.trim();
+    (!clean.is_empty()).then(|| clean.to_string())
 }

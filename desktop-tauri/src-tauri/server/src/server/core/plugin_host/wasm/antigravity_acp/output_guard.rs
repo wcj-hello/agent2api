@@ -19,6 +19,7 @@ const RETRY_INVALID_OUTPUT: &str = "⚠ Model produced invalid output.";
 const PREV_RESP_PREFIX: &str = "⚠ Your previous response ";
 const QUOTA_INDIVIDUAL: &str = "⚠ Individual quota reached";
 const QUOTA_THIRD_PARTY: &str = "⚠ Third-party quota reached";
+const QUOTA_POOL_EXHAUSTED: &str = "⚠ Quota pool exhausted";
 const BUSY_PREFIX: &str = "⚠ Our servers are experiencing high traffic right now";
 const UNAUTH_PREFIX: &str = "⚠ UNAUTHENTICATED (code 401)";
 const AUTH_EXPIRED: &str = "⚠ Authentication expired. Please log back in.";
@@ -57,9 +58,17 @@ impl InlineError {
         let (status, code, message, retry_after_secs) = match self {
             Self::Quota { detail, reset } => {
                 let secs = reset.as_deref().and_then(parse_reset_duration_secs);
-                let msg = if let Some(r) = reset {
+                let lower = detail.to_ascii_lowercase();
+                let msg = if lower.contains("quota pool exhausted") {
+                    match reset {
+                        Some(r) => format!(
+                            "Antigravity 组织共享额度池已耗尽（预计 {r} 后重置），请等待重置、联系管理员开启超额或切换账号"
+                        ),
+                        None => "Antigravity 组织共享额度池已耗尽（未开启超额计费），请等待重置、联系管理员开启超额或切换账号".to_string(),
+                    }
+                } else if let Some(r) = reset {
                     format!("Antigravity 当前模型额度受限（预计 {r} 后重置），请等待重置或切换账号")
-                } else if detail.to_ascii_lowercase().contains("ai credits") {
+                } else if lower.contains("ai credits") {
                     "Antigravity 账号 AI Credits 余额不足，请补充或切换账号".to_string()
                 } else {
                     "Antigravity 当前模型额度或请求窗口受限，请等待重置或切换账号".to_string()
@@ -91,12 +100,18 @@ impl InlineError {
                 "Antigravity 已停用该账号服务，请在官方页面申诉或切换账号".to_string(),
                 None,
             ),
-            Self::Eligibility(_) => (
-                403,
-                "antigravity_eligibility",
-                "该账号或当前地区不符合 Antigravity 官方使用条件，请检查账号地区或代理节点".to_string(),
-                None,
-            ),
+            Self::Eligibility(detail) => {
+                let lower = detail.to_ascii_lowercase();
+                let msg = if lower.contains("location")
+                    || lower.contains("region")
+                    || lower.contains("country")
+                {
+                    "Google 判定当前出口地区不支持 Antigravity：请将账号代理切换到 Google 支持的地区，或关闭指向不支持地区的代理".to_string()
+                } else {
+                    "官方报告该账号不符合 Antigravity 使用资格，请在官方页面确认账号状态".to_string()
+                };
+                (403, "antigravity_eligibility", msg, None)
+            }
             Self::ContentBlocked(_) => (
                 400,
                 "antigravity_content_blocked",
@@ -134,12 +149,17 @@ pub(super) struct FilterStep {
     pub filtered_notices: Vec<String>,
 }
 
+const MAX_LEADING_WS_HOLD_BYTES: usize = 4096;
+
 /// 逐块处理 `agent_message_chunk` 文本，在几乎零延迟的前提下剥离 `agy` 重试垃圾行并捕获尾部错误通告。
 pub(super) struct TextStreamFilter {
     at_line_start: bool,
     line_buf: String,
     skip_prev_tail: u8,
     held_terminal: Option<HeldTerminal>,
+    /// 尚未吐出任何非空白正文前暂存的前导空白（防止 `\n⚠ Verification Required` 先吐 `\n` 触发假 200）。
+    leading_ws_held: String,
+    has_emitted_content: bool,
     pub invalid_output_seen: bool,
 }
 
@@ -155,8 +175,32 @@ impl TextStreamFilter {
             line_buf: String::new(),
             skip_prev_tail: 0,
             held_terminal: None,
+            leading_ws_held: String::new(),
+            has_emitted_content: false,
             invalid_output_seen: false,
         }
+    }
+
+    /// 尚未输出过真实正文时暂存纯空白，确认收到非空白正文后再连同前导空白一起释放。
+    fn push_emit(&mut self, emit: &mut String, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if self.has_emitted_content {
+            emit.push_str(text);
+            return;
+        }
+        if text.chars().all(char::is_whitespace)
+            && self.leading_ws_held.len() + text.len() <= MAX_LEADING_WS_HOLD_BYTES
+        {
+            self.leading_ws_held.push_str(text);
+            return;
+        }
+        if !self.leading_ws_held.is_empty() {
+            emit.push_str(&std::mem::take(&mut self.leading_ws_held));
+        }
+        emit.push_str(text);
+        self.has_emitted_content = true;
     }
 
     pub(super) fn push(&mut self, chunk: &str) -> FilterStep {
@@ -186,6 +230,9 @@ impl TextStreamFilter {
                     if let Some(abort) =
                         self.process_complete_line(&line, &mut emit, &mut filtered_notices)
                     {
+                        if !self.has_emitted_content {
+                            self.leading_ws_held.clear();
+                        }
                         return FilterStep {
                             emit,
                             abort: Some(abort),
@@ -193,7 +240,7 @@ impl TextStreamFilter {
                         };
                     }
                 } else {
-                    emit.push_str(seg);
+                    self.push_emit(&mut emit, seg);
                     self.at_line_start = true;
                 }
             } else {
@@ -203,17 +250,17 @@ impl TextStreamFilter {
                     && self.skip_prev_tail == 0
                     && self.held_terminal.is_none()
                 {
-                    emit.push_str(rest);
+                    self.push_emit(&mut emit, rest);
                     break;
                 }
                 self.line_buf.push_str(rest);
                 self.at_line_start = false;
                 if self.should_release_partial() {
                     if let Some(held) = self.held_terminal.take() {
-                        emit.push_str(&held.raw_lines);
+                        self.push_emit(&mut emit, &held.raw_lines);
                     }
-                    emit.push_str(&self.line_buf);
-                    self.line_buf.clear();
+                    let buffered = std::mem::take(&mut self.line_buf);
+                    self.push_emit(&mut emit, &buffered);
                     self.skip_prev_tail = 0;
                 }
                 break;
@@ -234,11 +281,22 @@ impl TextStreamFilter {
         if !self.line_buf.is_empty() {
             let tail = std::mem::take(&mut self.line_buf);
             if let Some(abort) = self.process_complete_line(&tail, &mut emit, &mut filtered) {
+                if !self.has_emitted_content {
+                    self.leading_ws_held.clear();
+                }
                 return (emit, Some(abort), filtered);
             }
         }
         if let Some(held) = self.held_terminal.take() {
+            if !self.has_emitted_content {
+                self.leading_ws_held.clear();
+            }
             return (emit, Some(held.error), filtered);
+        }
+        if !self.leading_ws_held.is_empty() {
+            let ws = std::mem::take(&mut self.leading_ws_held);
+            emit = format!("{ws}{emit}");
+            self.has_emitted_content = true;
         }
         (emit, None, filtered)
     }
@@ -285,7 +343,7 @@ impl TextStreamFilter {
             }
             // 后续又出现了正常文本，说明刚才只是模型在回复中引用了错误样例，如实补发给客户端！
             let released = self.held_terminal.take().expect("some");
-            emit.push_str(&released.raw_lines);
+            self.push_emit(emit, &released.raw_lines);
         }
 
         // 处理 `⚠ Your previous response ...` 之后的 2 行重试提示
@@ -302,7 +360,7 @@ impl TextStreamFilter {
         }
 
         if !trimmed.starts_with(WARN_PREFIX) {
-            emit.push_str(raw_line);
+            self.push_emit(emit, raw_line);
             return None;
         }
 
@@ -341,13 +399,16 @@ impl TextStreamFilter {
             return None;
         }
 
-        emit.push_str(raw_line);
+        self.push_emit(emit, raw_line);
         None
     }
 }
 
 fn classify_terminal_notice(line: &str) -> Option<InlineError> {
-    if line.starts_with(QUOTA_INDIVIDUAL) || line.starts_with(QUOTA_THIRD_PARTY) {
+    if line.starts_with(QUOTA_INDIVIDUAL)
+        || line.starts_with(QUOTA_THIRD_PARTY)
+        || line.starts_with(QUOTA_POOL_EXHAUSTED)
+    {
         return Some(InlineError::Quota {
             detail: line.to_string(),
             reset: extract_reset_text(line),
@@ -611,6 +672,7 @@ impl AgyLogWatcher {
             if lower.contains("agent executor error:")
                 || lower.contains("blocked by content safety filters")
                 || lower.contains("resource_exhausted")
+                || lower.contains("quota pool exhausted")
                 || lower.contains("permission_denied")
                 || lower.contains("unauthenticated")
                 || lower.contains("verification required")
@@ -709,5 +771,55 @@ mod tests {
         let mut f = TextStreamFilter::new();
         let step = f.push("⚠ API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Resource has been exhausted.\n");
         assert!(matches!(step.abort, Some(InlineError::Quota { .. })));
+    }
+
+    #[test]
+    fn suppresses_leading_whitespace_before_terminal_verification_notice() {
+        let mut f = TextStreamFilter::new();
+        let s1 = f.push("\n");
+        assert!(s1.emit.is_empty(), "前导空行不应在确认正文前抢先触发 SSE head");
+        let s2 = f.push("⚠ Verification Required\n");
+        assert!(s2.emit.is_empty());
+        let (tail, err, _) = f.finish();
+        assert!(tail.is_empty(), "终态报错时应丢弃前导空白，得到 {tail:?}");
+        assert!(matches!(err, Some(InlineError::VerificationRequired { .. })));
+
+        // 普通文本前面带前导换行时，收到真实正文后会如实补齐前导空白
+        let mut normal = TextStreamFilter::new();
+        let n1 = normal.push("\n  ");
+        assert!(n1.emit.is_empty());
+        let n2 = normal.push("Hello!");
+        assert_eq!(n2.emit, "\n  Hello!");
+        let (ntail, nerr, _) = normal.finish();
+        assert!(ntail.is_empty());
+        assert!(nerr.is_none());
+    }
+
+    #[test]
+    fn catches_quota_pool_exhausted_and_releases_when_prose_continues() {
+        let mut f = TextStreamFilter::new();
+        let s = f.push("\n⚠ Quota pool exhausted. Contact your administrator to enable overages.\n");
+        assert!(s.emit.is_empty());
+        let (tail, err, _) = f.finish();
+        assert!(tail.is_empty());
+        match err {
+            Some(e @ InlineError::Quota { .. }) => {
+                let wire = e.into_wire_error(None);
+                let code = wire.code.as_deref().unwrap_or("");
+                assert!(code.contains("\"status\":429"), "got {code:?}");
+                assert!(code.contains("antigravity_quota"), "got {code:?}");
+                assert!(wire.message.contains("组织共享额度池"), "got {:?}", wire.message);
+            }
+            other => panic!("expected quota error, got {other:?}"),
+        }
+
+        let mut quoted = TextStreamFilter::new();
+        let q1 = quoted.push("⚠ Quota pool exhausted. Contact your administrator to enable overages.\n");
+        assert!(q1.emit.is_empty());
+        let q2 = quoted.push("This is an example error message.\n");
+        assert!(q2.emit.contains("⚠ Quota pool exhausted"));
+        assert!(q2.emit.contains("This is an example error message."));
+        let (_, qerr, _) = quoted.finish();
+        assert!(qerr.is_none());
     }
 }

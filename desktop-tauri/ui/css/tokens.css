@@ -60,7 +60,15 @@ body {
   .shell { height: 100dvh; }
 }
 
-h1, h2, h3, h4, p { margin: 0; }
+/* 放到 @layer base 里并对齐组件库编译产物（islands/ui.css）的层序，避免未分层的重置压过 @layer utilities 的间距类。
+   注意：必须把 Tailwind v4 的 properties 层排在最前面；tokens.css 早于 ui.css 加载，若此处漏写 properties，
+   浏览器会把 ui.css 里的 @layer properties 追加到 utilities 之后，导致 WebKit/旧版浏览器触发的 --tw-* 兜底归零规则
+   反过来压过 -translate-x-1/2 等工具类，引发弹窗等居中元素偏移到屏幕右下象限（issue #924）。 */
+@layer properties, theme, base, components, utilities;
+
+@layer base {
+  h1, h2, h3, h4, p { margin: 0; }
+}
 
 button { cursor: pointer; }
 code, kbd { font-family: var(--font-mono); font-size: .93em; }
@@ -125,6 +133,46 @@ code, kbd { font-family: var(--font-mono); font-size: .93em; }
   background-clip: content-box;
 }
 ::-webkit-scrollbar-corner { background: transparent; }
+
+/* 表格横向滚动条常驻可见：完全复用上方全局自定义滚动条样式（无底轨透明槽 + 细圆角滑块），
+   仅取消横向滑块的自动全透明隐藏，让 Windows 鼠标用户始终能看到并拖动；不溢出时不占空间。 */
+.acct-scroll::-webkit-scrollbar-thumb:horizontal,
+.models-table-wrap::-webkit-scrollbar-thumb:horizontal,
+#req-list::-webkit-scrollbar-thumb:horizontal,
+#log-list::-webkit-scrollbar-thumb:horizontal,
+[data-slot='table-container']::-webkit-scrollbar-thumb:horizontal {
+  background-color: rgb(var(--sb-rgb) / 0.28);
+  border: 3px solid transparent;
+  background-clip: content-box;
+  border-radius: var(--r-pill);
+}
+.acct-scroll::-webkit-scrollbar-thumb:horizontal:hover,
+.models-table-wrap::-webkit-scrollbar-thumb:horizontal:hover,
+#req-list::-webkit-scrollbar-thumb:horizontal:hover,
+#log-list::-webkit-scrollbar-thumb:horizontal:hover,
+[data-slot='table-container']::-webkit-scrollbar-thumb:horizontal:hover {
+  background-color: rgb(var(--sb-rgb) / 0.44);
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+.acct-scroll::-webkit-scrollbar-thumb:horizontal:active,
+.models-table-wrap::-webkit-scrollbar-thumb:horizontal:active,
+#req-list::-webkit-scrollbar-thumb:horizontal:active,
+#log-list::-webkit-scrollbar-thumb:horizontal:active,
+[data-slot='table-container']::-webkit-scrollbar-thumb:horizontal:active {
+  background-color: rgb(var(--sb-rgb) / 0.58);
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+@supports not selector(::-webkit-scrollbar) {
+  .acct-scroll,
+  .models-table-wrap,
+  #req-list,
+  #log-list,
+  [data-slot='table-container'] {
+    scrollbar-color: var(--border-strong) transparent;
+  }
+}
 
 /* ─── 工具类 ─── */
 .mono { font-family: var(--font-mono); }

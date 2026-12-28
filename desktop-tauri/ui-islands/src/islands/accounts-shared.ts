@@ -115,6 +115,7 @@ export type BatchAccountsPayload = {
   maxConcurrent?: number
   maxRpm?: number
   rpmWaitSeconds?: number
+  codexServiceTier?: string
   usageQuery?: UsageQuerySettings
   limiterGroups?: LimiterGroup[]
   limiters?: LimiterRule[]
@@ -182,6 +183,8 @@ export type AccountRecord = {
   desktopLaunchAvailable?: boolean
   /** 本机官方客户端当前正在登录的客户端名称列表（目前仅 Antigravity 注入） */
   localActiveClients?: string[]
+  /** 本机正在以独立多开窗口运行的客户端列表（目前仅 Windows 本机 Antigravity 注入） */
+  localIsolatedClients?: Array<{ client: string; label: string }>
   /**
    * 后端注入的**跨家事实**：这条账号有没有可用凭证（`has_token || desktop ||
    * apiKey || jwt || noAuth`，见后端 `state::has_credentials`）。
@@ -245,6 +248,7 @@ export type AccountRecord = {
   maxConcurrent?: number
   maxRpm?: number
   rpmWaitSeconds?: number
+  codexServiceTier?: string
   allowRouteSkip?: boolean
   checkinAt?: number
   /**
@@ -287,12 +291,24 @@ export type AccountRecord = {
 export type { HiddenAccountReason, HiddenAccountProvider, HiddenAccountsSummary } from '../../../ui-shared/plugins'
 
 /** `wbApp.getState()?.accounts` 的形状（providers 摘要 + 账号清单） */
+export type ProviderCustomGroup = {
+  id: string
+  name: string
+  color: string
+}
+
+export type ProviderGroupsSettings = {
+  groups: ProviderCustomGroup[]
+  assignments: Record<string, string>
+}
+
 export type AccountsSnapshot = {
   accounts?: AccountRecord[]
   indexOnly?: boolean
   total?: number
   summary?: AccountListSummary
   accountFeatures?: Record<string, unknown>
+  providerGroups?: ProviderGroupsSettings
   providerIcons?: Record<string, string>
   providerIconsRev?: string
   providerIconsUnchanged?: boolean
@@ -357,8 +373,19 @@ export type AccountsBridge = {
   reorderAccounts(queue: string[]): Promise<unknown>
   getAccountSorting(): Promise<AccountSorting>
   saveAccountSorting(payload: { provider: string; rules: GroupSortRule[] | null; onlyIfUnset?: boolean }): Promise<AccountSorting>
+  getProviderGroups?(): Promise<ProviderGroupsSettings>
+  saveProviderGroups?(payload: ProviderGroupsSettings): Promise<ProviderGroupsSettings>
   moveAccount(id: string, direction: 'up' | 'down'): Promise<unknown>
   clearRateLimits(id: string, model?: string | null, includeProvider?: boolean): Promise<unknown>
+  revealAccountCredentials?(
+    id: string,
+    payload: { probe?: boolean; password?: string; confirm?: boolean },
+  ): Promise<{
+    requiresPassword?: boolean
+    id?: string
+    provider?: string
+    fields?: Array<{ key: string; label: string; value: string }>
+  } | null | undefined>
   /**
    * 账号路由（策略 / 粘性 / 退避 / 垫底 / 熔断）与候选队列可见化。
    * `setRoutingConfig` 收**部分**补丁、返回生效后的全量值（与 /api/timeouts
@@ -470,7 +497,13 @@ export function poolItemAddress(item: PoolItem): string {
 
 export function poolItemLabel(item: PoolItem): string {
   const name = item.name || item.id
-  const parts = [item.source === 'clash' ? 'EasyClash' : '', item.resolveError ? t('解析失败') : poolItemAddress(item), item.enabled === false ? t('已禁用') : ''].filter(Boolean)
+  const usedCount = item.usedBy?.length ?? 0
+  const parts = [
+    item.source === 'clash' ? 'EasyClash' : '',
+    item.resolveError ? t('解析失败') : poolItemAddress(item),
+    usedCount > 0 ? t('{n} 个账号在用', { n: usedCount }) : '',
+    item.enabled === false ? t('已禁用') : '',
+  ].filter(Boolean)
   return parts.length ? t('{name}（{parts}）', { name, parts: parts.join(' · ') }) : name
 }
 
@@ -548,12 +581,14 @@ export type SharedWindow = {
       headers?: Record<string, string>
       extraBody?: Record<string, unknown>
       extraBodyMode?: 'default' | 'override' | string
+      imagesEditStyle?: 'multipart' | 'json' | string
     } | null | undefined>
     update?: (patch: {
       id: string; name: string; protocol: string; baseUrl: string; clientEmulation?: string
       headers?: Record<string, string>
       extraBody?: Record<string, unknown>
       extraBodyMode?: 'default' | 'override'
+      imagesEditStyle?: 'multipart' | 'json'
     }) => Promise<unknown>
     remove?: (id: string) => Promise<boolean>
   }
@@ -596,6 +631,7 @@ export type ColSettingsSpec = {
 export type ColSettingsHandle = {
   apply<C extends { key: string }>(columns: C[]): Array<C & { align: Align }>
   config(): Array<{ key: string; visible: boolean; align: Align }>
+  headerAlign?(): Align
 }
 
 export function shared(): SharedWindow {

@@ -118,9 +118,14 @@ pub async fn put_routing(State(_state): State<ServerState>, body: Bytes) -> Resp
         Ok(value) => value,
         Err(response) => return response,
     };
+    let provider_prefixed_models = match bool_field(config::KEY_ROUTING_PROVIDER_PREFIXED_MODELS) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
     patch.failover_backoff = failover_backoff;
     patch.sink = sink;
     patch.breaker_enabled = breaker_enabled;
+    patch.provider_prefixed_models = provider_prefixed_models;
     let int_field = |key: &str, min: i64, max: i64| -> Result<Option<i64>, Response> {
         match object.get(key) {
             None => Ok(None),
@@ -178,6 +183,7 @@ pub(crate) fn routing_json(settings: RoutingSettings) -> Value {
         config::KEY_ROUTING_BREAKER_THRESHOLD: settings.breaker_threshold,
         config::KEY_ROUTING_BREAKER_TIMEOUT: settings.breaker_timeout_seconds,
         config::KEY_ROUTING_BREAKER_SUCCESS: settings.breaker_success_threshold,
+        config::KEY_ROUTING_PROVIDER_PREFIXED_MODELS: settings.provider_prefixed_models,
     })
 }
 
@@ -239,13 +245,26 @@ pub(crate) fn queue_for_accounts(state: &ServerState, model: Option<String>, acc
     let facts = crate::server::core::limiter::sources::facts();
     let limiter_counts = crate::server::core::limiter::counter::facts();
     let mut free_cache = crate::server::core::limiter::evaluate::FreeModelCache::default();
-    let limiter_blocked: HashSet<String> = scoped
-        .iter()
-        .filter(|account| crate::server::core::limiter::evaluate::blocked_cached(
-            account, &keys.for_account(account), &facts, &limiter_counts, now, &mut free_cache,
-        ))
-        .filter_map(|account| routing::account_id(account).map(str::to_string))
-        .collect();
+    let mut limiter_blocked: HashSet<String> = HashSet::new();
+    let mut limiter_reasons: HashMap<String, (String, i64)> = HashMap::new();
+    let mut limiter_deprioritized: HashMap<String, (String, i64)> = HashMap::new();
+    for account in &scoped {
+        let Some(id) = routing::account_id(account) else { continue };
+        let key = crate::server::core::routing_groups::attempt_key(account);
+        let model_key = keys.for_account(account);
+        if let Some(info) = crate::server::core::limiter::evaluate::block_info_cached(
+            account, &model_key, &facts, &limiter_counts, now, &mut free_cache,
+        ) {
+            limiter_blocked.insert(id.to_string());
+            if !info.0.is_empty() || info.1 > 0 {
+                limiter_reasons.insert(key, info);
+            }
+        } else if let Some(info) = crate::server::core::limiter::evaluate::deprioritized_info_cached(
+            account, &model_key, &facts, &limiter_counts, now, &mut free_cache,
+        ) {
+            limiter_deprioritized.insert(key, info);
+        }
+    }
     let settings = config::routing_settings_for_model(model.as_deref().unwrap_or(""));
     // 面板只**看**当前状态，不做粘性查找、不前进轮转游标 —— 预演不该刷新
     // 任何会话的计时，也不该消耗下一次轮转。家内轮询的各家游标同理，所以
@@ -258,6 +277,8 @@ pub(crate) fn queue_for_accounts(state: &ServerState, model: Option<String>, acc
         resting: &resting,
         open: &open,
         limiter_blocked: &limiter_blocked,
+        limiter_reasons: Some(&limiter_reasons),
+        limiter_deprioritized: Some(&limiter_deprioritized),
         cursor: None,
         provider_cursors: None,
         sticky_account: None,

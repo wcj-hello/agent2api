@@ -85,7 +85,13 @@ export type GrowthTask = {
 /** 本页用到的壳侧接口（`bridge.rs` 的签到那一段） */
 type CheckinBridge = {
   getCheckinCenter?: () => Promise<CheckinCenter | null | undefined>
-  checkinAllAccounts?: (id?: string) => Promise<CheckinRunResult | null | undefined>
+  checkinAllAccounts?: (arg?: string | { id?: string; provider?: string; providers?: string[] }) => Promise<CheckinRunResult | null | undefined>
+  /** 叫停正在跑的「全部签到」；回 `{ cancelled }`（这次叫停算不算数） */
+  stopCheckinAll?: () => Promise<{ cancelled?: boolean } | null | undefined>
+  /** 起一轮后台的手动批量（有这个接口的网关用它，不受单请求超时约束）；立刻回这一轮的状态 */
+  startCheckinAll?: (arg?: { provider?: string; providers?: string[]; ids?: string[] }) => Promise<CheckinJobStatus | null | undefined>
+  getCheckinStatus?: () => Promise<CheckinJobStatus | null | undefined>
+  updateAccount?: (id: string, patch: Record<string, unknown>) => Promise<unknown>
   runCheckinActivity?: (id: string, mode: string) => Promise<CheckinRunResult | null | undefined>
   getCheckinActivityStatus?: (id: string) => Promise<ActivityRunStatus | undefined>
   resetCheckinActivity?: (id: string) => Promise<{ cleared?: string[]; message?: string } | null | undefined>
@@ -155,11 +161,28 @@ type CheckinRunResult = CheckinResultRow & {
   results?: CheckinResultRow[]
   reason?: string
   state?: AutoState
+  /** 批量没签完时的原因：时间预算用完（`deadline`）或被叫停（`cancelled`）；签完了没有这个键 */
+  stopped?: 'deadline' | 'cancelled'
+  /** 批量没签完时，还有多少个账号没轮到 */
+  remaining?: number
 }
+
+/** 后台一轮的状态（`GET /api/accounts/checkin/status`）：进度与跑完后的汇总 */
+export type CheckinJobStatus = {
+  running?: boolean
+  startedAt?: number
+  done?: number
+  total?: number
+  failed?: number
+  result?: CheckinRunResult | null
+}
+
+/** 轮询后台一轮进度的间隔 */
+export const CHECKIN_JOB_POLL_MS = 1000
 
 type SharedWindow = {
   workbuddyDesktop?: CheckinBridge
-  wbZcodeClaimVerification?: { watch?: (accountId?: string) => () => void }
+  wbZcodeClaimVerification?: { watch?: (accountId?: string) => () => void; cancel?: () => void }
   wbApp?: {
     /** 切页 / 刷新时由壳调用；本页只在自己可见时轮询 */
     readonly currentPage?: string
@@ -222,6 +245,8 @@ export type Store = {
   signing: Set<string>
   /** 正在跑的整批签到 */
   runningAll: boolean
+  /** 后台那一轮的进度与结果（没起过或退回同步接口时是 null） */
+  checkinJob: CheckinJobStatus | null
   /** 保活模型链草稿（null = 跟随快照） */
   keepaliveDraft: string[] | null
   /** 猫猫旅行时刻草稿（null = 跟随快照） */
@@ -265,6 +290,7 @@ export const store: Store = {
   editingId: null,
   signing: new Set(),
   runningAll: false,
+  checkinJob: null,
   keepaliveDraft: null,
   travelTimesDraft: null,
   records: [],
@@ -435,13 +461,22 @@ async function run<T>(
   }
 }
 
-/** 全部签到（`id` 为空 = 签全部可签账号） */
-export async function runAllCheckin(accountId?: string): Promise<void> {
+/**
+ * 全部签到（`accountId` 为空且 `provider` 为空 = 签全部可签账号；给了 `provider` 则只签该分类）。
+ * 有后台接口的网关（`startCheckinAll`）走后台一轮：不受单请求超时约束、能看进度、能停；
+ * 没有的旧网关照旧走同步接口。
+ */
+export async function runAllCheckin(accountId?: string, provider?: string): Promise<void> {
   if (store.runningAll) return
   patch({ runningAll: true })
   const stopWatch = (window as unknown as SharedWindow).wbZcodeClaimVerification?.watch?.(accountId)
   try {
-    const result = await bridge().checkinAllAccounts?.(accountId)
+    const arg = accountId ? accountId : provider ? { provider } : undefined
+    if (!accountId && bridge().startCheckinAll) {
+      reportRunResult(await watchCheckinJob(provider ? { provider } : undefined))
+      return
+    }
+    const result = await bridge().checkinAllAccounts?.(arg)
     reportRunResult(result)
   } catch (error) {
     toast(`签到失败：${errorMessage(error)}`, 'err')
@@ -449,6 +484,60 @@ export async function runAllCheckin(accountId?: string): Promise<void> {
     stopWatch?.()
     patch({ runningAll: false, recordsStale: true })
     await loadCenter(true)
+  }
+}
+
+const sleep = (ms: number) => new Promise<void>((resolve) => { setTimeout(resolve, ms) })
+
+function emitCheckinJob(status: CheckinJobStatus | null): void {
+  if (typeof window === 'undefined' || typeof window.dispatchEvent !== 'function') return
+  const EventCtor = typeof CustomEvent === 'function' ? CustomEvent : null
+  if (EventCtor) {
+    window.dispatchEvent(new EventCtor('wb:checkin-job', { detail: status }))
+  }
+}
+
+/** 起一轮后台批量并轮询到它跑完：进度一路写进 store，交回这一轮的汇总（出错则抛） */
+async function watchCheckinJob(
+  arg: { provider?: string } | undefined,
+): Promise<CheckinRunResult | null | undefined> {
+  let status = await bridge().startCheckinAll?.(arg)
+  while (status?.running) {
+    patch({ checkinJob: status })
+    emitCheckinJob(status)
+    await sleep(CHECKIN_JOB_POLL_MS)
+    status = await bridge().getCheckinStatus?.()
+  }
+  const finalStatus = status ?? null
+  patch({ checkinJob: finalStatus })
+  emitCheckinJob(finalStatus)
+  const result = status?.result
+  if (typeof result?.error === 'string') throw new Error(result.error)
+  return result
+}
+
+/** 叫停正在跑的「全部签到」：后端在两个账号之间看一眼叫停标志，带着已有的结果照常应答 */
+export async function cancelAllCheckin(): Promise<void> {
+  try {
+    await bridge().stopCheckinAll?.()
+    ;(window as unknown as SharedWindow).wbZcodeClaimVerification?.cancel?.()
+  } catch (error) {
+    toast(`${t('停止失败')}：${errorMessage(error)}`, 'err')
+  }
+}
+
+/** 切换单账号「参与签到」开关（关闭后跳过定时与全部签到，不影响手动单签） */
+export async function toggleAccountCheckinEnabled(accountId: string, enabled: boolean): Promise<void> {
+  if (store.saving) return
+  patch({ saving: true })
+  try {
+    await bridge().updateAccount?.(accountId, { checkinEnabled: enabled })
+    toast(t(enabled ? '已开启该账号参与签到' : '已关闭该账号参与签到'), 'ok')
+    await loadCenter(true)
+  } catch (error) {
+    toast(`${t('保存失败')}：${errorMessage(error)}`, 'err')
+  } finally {
+    patch({ saving: false })
   }
 }
 
@@ -483,7 +572,7 @@ function rowMessage(row: CheckinResultRow): string {
 }
 
 /** 提示以逐账号执行结果为准，HTTP 成功仅表示整轮执行完毕。 */
-function reportRunResult(result: CheckinRunResult | null | undefined, single = false): void {
+export function reportRunResult(result: CheckinRunResult | null | undefined, single = false): void {
   if (!result) return
   const rows = Array.isArray(result.results) ? result.results
     : result.claim || result.activity || result.error ? [result] : []
@@ -500,6 +589,17 @@ function reportRunResult(result: CheckinRunResult | null | undefined, single = f
   const failedRows = rows.filter(row => !rowCompleted(row) && !rowPending(row))
   const failed = result.failedCount ?? result.failed?.length ?? failedRows.length
   const activeText = active > 0 ? `，日活保活 ${active} 个` : ''
+  if (result.stopped) {
+    // 没签完：时间预算用完先停下，或者用户点了「停止」。说清签到了哪、还剩多少；
+    // 再点一次会从剩下的接着签（后端把今天还没签的排在前面）
+    const failedText = failed > 0 ? `，${failed} 个失败` : ''
+    const progress = `${succeeded}/${total} 个成功${activeText}${failedText}，还有 ${Number(result.remaining) || 0} 个没轮到`
+    toast(
+      result.stopped === 'cancelled' ? `已停止签到：${progress}` : `签到没跑完：${progress}。再点一次接着签`,
+      'warn',
+    )
+    return
+  }
   if (failed > 0) {
     const failures = result.failed?.length ? result.failed : failedRows.map(rowMessage)
     const names = failures.length ? `（${failures.slice(0, 5).join('、')}）` : ''

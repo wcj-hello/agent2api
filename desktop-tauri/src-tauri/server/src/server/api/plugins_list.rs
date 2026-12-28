@@ -23,6 +23,8 @@ pub struct ListQuery {
     pub scope: Option<String>,
     #[serde(default)]
     pub icons: Option<String>,
+    #[serde(default)]
+    pub refresh: Option<String>,
 }
 
 struct Sha256Writer(sha2::Sha256);
@@ -291,6 +293,7 @@ fn build_installed_list(
     result["target"] = json!(plugin_host::host_target());
     result["protocol"] = json!(agent2api_provider_protocol::PROTOCOL_VERSION);
     result["maxPackBytes"] = json!(MAX_PACK_BYTES);
+    result["maxScriptPackBytes"] = json!(plugin_host::script::MAX_PACKAGE_BYTES);
     result["supportsPackPreview"] = json!(true);
     result["pluginsDir"] = json!(plugin_host::plugins_dir_display());
     result["updates"] = updates;
@@ -351,6 +354,7 @@ fn build_scoped_list(
         "meta" => Some(finalize_conditional(
             json!({
                 "maxPackBytes": MAX_PACK_BYTES,
+                "maxScriptPackBytes": plugin_host::script::MAX_PACKAGE_BYTES,
                 "supportsPackPreview": true,
             }),
             expected_rev,
@@ -360,6 +364,9 @@ fn build_scoped_list(
 }
 
 pub(super) fn build_list_response(store: AccountStore, query: ListQuery) -> Value {
+    if query.refresh.as_deref() == Some("1") {
+        plugin_host::script::refresh_catalog_on_page_open();
+    }
     let expected_rev = query.rev.as_deref();
     let use_icon_urls = query.icons.as_deref() == Some("url");
     if let Some(scope_name) = query.scope.as_deref() {
@@ -375,6 +382,7 @@ pub(super) fn build_list_response(store: AccountStore, query: ListQuery) -> Valu
     result["target"] = json!(plugin_host::host_target());
     result["protocol"] = json!(agent2api_provider_protocol::PROTOCOL_VERSION);
     result["maxPackBytes"] = json!(MAX_PACK_BYTES);
+    result["maxScriptPackBytes"] = json!(plugin_host::script::MAX_PACKAGE_BYTES);
     result["supportsPackPreview"] = json!(true);
     result["pluginsDir"] = json!(plugin_host::plugins_dir_display());
     result["updates"] = merge_updates(&packs, &catalog, &states);

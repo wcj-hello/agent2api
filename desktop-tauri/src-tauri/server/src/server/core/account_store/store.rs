@@ -661,8 +661,10 @@ impl AccountStore {
         let edition = resolve_edition(record.edition().as_deref());
         // 轮询档取**下一个**出口（游标属于「这条账号的出网进度」）：凭证读数是
         // 一次真实的出网准备，与展示口径分开，见 `resolve_account_proxy_rotating`。
-        let resolution = resolve_account_proxy_rotating(Some(&record.proxy()), record.id());
+        let raw_proxy = record.proxy();
+        let resolution = resolve_account_proxy_rotating(Some(&raw_proxy), record.id());
         let (proxy, proxy_error) = split_resolution(resolution);
+        let proxy_direct = crate::server::core::proxies::is_direct_config(Some(&raw_proxy));
         Some(CredentialsById {
             id: record.id().to_string(),
             name: record.name(),
@@ -678,7 +680,14 @@ impl AccountStore {
             enabled: record.enabled(),
             proxy,
             proxy_error,
+            proxy_direct,
         })
+    }
+
+    /// 并行选路只判定账号是否仍存在且有凭证，不构造会话、不消耗代理轮换游标。
+    /// 本判据与 get_session_by_id 相同，真正发车时仍需再次校验。
+    pub(crate) fn has_route_credentials(&self, id: &str) -> bool {
+        self.read_record(id).is_some_and(|record| record.has_credentials())
     }
 
     /// 指定账号的完整会话形态（Node 版 getSessionById）；不存在/无凭证时 None
@@ -690,13 +699,16 @@ impl AccountStore {
         if !record.has_credentials() {
             return None;
         }
-        let resolution = resolve_account_proxy_rotating(Some(&record.proxy()), record.id());
+        let raw_proxy = record.proxy();
+        let resolution = resolve_account_proxy_rotating(Some(&raw_proxy), record.id());
         let (proxy, proxy_error) = split_resolution(resolution);
+        let proxy_direct = crate::server::core::proxies::is_direct_config(Some(&raw_proxy));
         Some(SessionById {
             id: record.id().to_string(),
             session: self.session_from_record(&record),
             proxy,
             proxy_error,
+            proxy_direct,
         })
     }
 
@@ -719,6 +731,10 @@ impl AccountStore {
         crate::server::core::proxy_rotate::next(&config, record.id())
             .map(Some)
             .map_err(|reason| reason)
+    }
+
+    pub(crate) fn cleanup_deleted_accounts(&self, ids: &[String]) {
+        crate::server::core::plugin_host::wasm::tasks::prune_accounts(ids);
     }
 }
 

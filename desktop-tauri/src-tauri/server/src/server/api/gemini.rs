@@ -14,7 +14,7 @@ use std::task::{Context, Poll};
 
 use axum::body::{Body, Bytes};
 use axum::extract::{Extension, Path, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
+use axum::http::{header, Extensions, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::response::Response;
 use futures::{Stream, StreamExt};
 use serde_json::{json, Value};
@@ -61,10 +61,13 @@ pub fn gemini_error_response_with_status(status: u16, error: &GatewayError) -> R
 pub async fn list_models(
     State(state): State<ServerState>,
     headers: HeaderMap,
+    extensions: Extensions,
     uri: Uri,
 ) -> Response {
     let scope = if super::model_access::has_gemini_credential(&headers, uri.query()) {
-        match super::model_access::authenticate_gemini(&headers, uri.query(), "") {
+        let auth_result = super::model_access::authenticate_gemini(&headers, uri.query(), "");
+        crate::server::http::record_gateway_auth_outcome(&headers, &extensions, &auth_result);
+        match auth_result {
             Ok(access) => access.scope,
             Err(error) => return gemini_error_response(&error),
         }
@@ -86,10 +89,13 @@ pub async fn get_model(
     State(state): State<ServerState>,
     Path(raw_path): Path<String>,
     headers: HeaderMap,
+    extensions: Extensions,
     uri: Uri,
 ) -> Response {
     let scope = if super::model_access::has_gemini_credential(&headers, uri.query()) {
-        match super::model_access::authenticate_gemini(&headers, uri.query(), "") {
+        let auth_result = super::model_access::authenticate_gemini(&headers, uri.query(), "");
+        crate::server::http::record_gateway_auth_outcome(&headers, &extensions, &auth_result);
+        match auth_result {
             Ok(access) => access.scope,
             Err(error) => return gemini_error_response(&error),
         }
@@ -131,6 +137,7 @@ pub async fn dispatch_model_action(
     key_scope: Option<Extension<KeyScope>>,
     key_identity: Option<Extension<crate::server::request_stats::ApiKeyIdentity>>,
     key_source: Option<Extension<Arc<crate::server::config::model_key_source::Source>>>,
+    client_ip: Option<Extension<crate::server::request_stats::RequestClientIp>>,
     body: Body,
 ) -> Response {
     let decoded = percent_decode_path(&raw_spec);
@@ -165,6 +172,7 @@ pub async fn dispatch_model_action(
                 key_scope,
                 key_identity,
                 key_source,
+                client_ip,
                 bytes,
             ))
             .await
@@ -219,11 +227,12 @@ async fn handle_generate(
     key_scope: Option<Extension<KeyScope>>,
     key_identity: Option<Extension<crate::server::request_stats::ApiKeyIdentity>>,
     key_source: Option<Extension<Arc<crate::server::config::model_key_source::Source>>>,
+    client_ip: Option<Extension<crate::server::request_stats::RequestClientIp>>,
     body: Bytes,
 ) -> Response {
     let scope = key_scope.map(|Extension(scope)| scope);
     let started_at = logging::now_ms();
-    let source = pipeline::request_source(&headers, key_identity);
+    let source = pipeline::request_source(&headers, key_identity, client_ip);
     let action = if stream {
         "streamGenerateContent"
     } else {

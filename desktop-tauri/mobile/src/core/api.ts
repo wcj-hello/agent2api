@@ -2,9 +2,19 @@
 import { watchClaimVerification } from './claim-verification'
 import { locale } from './i18n'
 import type { UsageQueryRow } from '../../../ui-shared/usage-query-state'
+import type { UsageQueryStart, UsageQueryTask } from '../../../ui-shared/usage-query-task'
 import type { UsageQuerySettings } from '../../../ui-shared/usage-query-settings'
+import type { CreditExpirySummary } from '../../../ui-shared/credit-expiry'
 
 /* ─── 会话与账号 ─────────────────────────────────────────── */
+
+export type AccountFeatureFlags = {
+  usage?: boolean
+  usageDetail?: boolean
+  creditDetail?: boolean
+  creditExpiry?: boolean
+  [key: string]: unknown
+}
 
 export type ProviderSummary = {
   id?: string
@@ -61,13 +71,19 @@ export type Account = {
   proxy?: {
     source?: string
     id?: string
+    label?: string
     protocol?: string
     host?: string
     port?: number | null
+    config?: {
+      source?: string
+      proxyId?: string
+    } | null
   } | null
   maxConcurrent?: number
   maxRpm?: number
   rpmWaitSeconds?: number
+  balanceQuery?: { scheme?: string; [key: string]: unknown } | null
   usageQuery?: Partial<UsageQuerySettings>
   [key: string]: unknown
 }
@@ -99,7 +115,11 @@ export type SessionPayload = {
     providers?: ProviderSummary[]
   }
   providerIcons?: Record<string, string>
+  providerIconsRev?: string
+  providerIconsUnchanged?: boolean
+  accountFeatures?: Record<string, AccountFeatureFlags>
   claimVerificationProviders?: string[]
+  accountVerificationProviders?: string[]
   lastRequestModel?: string | null
   routedAccountId?: string | null
   defaultModel?: string | null
@@ -107,8 +127,15 @@ export type SessionPayload = {
   models?: Array<{ id?: string; name?: string; provider?: string; providerLabel?: string }>
 }
 
-export function fetchSession(signal?: AbortSignal): Promise<SessionPayload> {
-  return apiCall<SessionPayload>('/api/session', { signal })
+export function fetchSession(
+  signal?: AbortSignal,
+  options?: { accountsIndex?: boolean; iconsRev?: string },
+): Promise<SessionPayload> {
+  const params = new URLSearchParams()
+  if (options?.accountsIndex !== false) params.set('accounts', 'index')
+  if (options?.iconsRev) params.set('iconsRev', options.iconsRev)
+  const qs = params.toString()
+  return apiCall<SessionPayload>(qs ? `/api/session?${qs}` : '/api/session', { signal })
 }
 
 export function fetchAccounts(signal?: AbortSignal): Promise<{
@@ -194,24 +221,127 @@ export type UsageRow = UsageQueryRow & {
   }>
 }
 
+export type DailyBurnSample = {
+  at: number
+  kind: 'first' | 'burn' | 'gain' | 'reset' | 'unchanged'
+  delta?: number
+  balance: number
+}
+
+export type DailyBurnSummary = {
+  status: 'normal' | 'sampling'
+  used: number
+  added: number
+  resets: number
+  unit: string
+  firstAt: number
+  firstBalance: number
+  currentAt: number
+  currentBalance: number
+  samples?: DailyBurnSample[]
+}
+
+export type GroupDailyBurnSummary = {
+  used: number
+  counted: number
+  sampling: number
+  total: number
+  unit: string
+  lowEstimate: boolean
+}
+
+export type GroupRatioReading = {
+  label: string
+  percent: number | null
+  unlimited: boolean
+  shortWindow?: boolean
+}
+
+export type GroupBalanceData = {
+  counted: number
+  total: number
+  sum: number | null
+  unlimited: number
+  unit: string
+  failed: number
+  verificationRequired?: number
+  uncountable: number
+  pending: number
+  partial: number
+  scope?: 'group' | 'filtered'
+  additive: boolean
+  ratio: {
+    percent: number
+    hasShortWindow: boolean
+    adjusted: boolean
+    windows: GroupRatioReading[]
+  } | null
+  expiring?: CreditExpirySummary
+}
+
 export type UsageSnapshot = {
   at?: number
   results?: UsageRow[]
+  queries?: UsageQueryTask[]
+  dailyBurn?: Record<string, DailyBurnSummary>
+  dailyBurnRev?: number
+  resultsRev?: string
+  resultsUnchanged?: boolean
+  partial?: boolean
 }
 
-export function fetchUsageSnapshot(signal?: AbortSignal, ids?: string[]): Promise<UsageSnapshot> {
-  return ids
-    ? apiCall<UsageSnapshot>('/api/accounts/usage/snapshot', { method: 'POST', body: { ids }, signal })
-    : apiCall<UsageSnapshot>('/api/accounts/usage/snapshot', { signal })
+export function fetchUsageSnapshot(
+  signal?: AbortSignal,
+  ids?: string[],
+  options?: { resultsRev?: string },
+): Promise<UsageSnapshot> {
+  const resultsRev = options?.resultsRev?.trim()
+  if (ids) {
+    return apiCall<UsageSnapshot>('/api/accounts/usage/snapshot', {
+      method: 'POST',
+      body: resultsRev ? { ids, resultsRev } : { ids },
+      signal,
+    })
+  }
+  const path = resultsRev
+    ? `/api/accounts/usage/snapshot?resultsRev=${encodeURIComponent(resultsRev)}`
+    : '/api/accounts/usage/snapshot'
+  return apiCall<UsageSnapshot>(path, { signal })
 }
 
 export function fetchAccountUsage(id: string): Promise<{ results?: UsageRow[] }> {
   return apiCall<{ results?: UsageRow[] }>(`/api/accounts/usage?id=${encodeURIComponent(id)}`)
 }
 
+export function startUsageQuery(
+  target?: string | string[],
+  replace = true,
+): Promise<UsageQueryStart> {
+  if (Array.isArray(target)) {
+    return apiCall<UsageQueryStart>('/api/accounts/usage/start', {
+      method: 'POST',
+      body: { ids: target, replace },
+    })
+  }
+  return apiCall<UsageQueryStart>('/api/accounts/usage/start', {
+    method: 'POST',
+    body: { id: target || null, replace },
+  })
+}
+
+export function cancelUsageQuery(
+  id: string,
+  requestId: string,
+): Promise<{ cancelled?: boolean }> {
+  return apiCall<{ cancelled?: boolean }>('/api/accounts/usage/cancel', {
+    method: 'POST',
+    body: { id, requestId },
+  })
+}
+
 /* ─── 动态添加账号 ───────────────────────────────────────── */
 
-import type { Alicom4Config, GeetestConfig } from '../../../ui-shared/plugin-captcha-frames'
+import type { Alicom4Config, AliyunLoginConfig, GeetestConfig, LoginQr } from '../../../ui-shared/plugin-captcha-frames'
 
 export type DynamicLoginPromptOption = {
   value: string
@@ -236,6 +366,7 @@ export type DynamicLoginField = {
 export type SmsChallenge =
   | ({ type: 'geetest' } & GeetestConfig)
   | ({ type: 'alicom4' } & Alicom4Config)
+  | ({ type: 'aliyun' } & AliyunLoginConfig)
   | { type: 'external'; url: string }
 
 export type SmsConfig = {
@@ -248,7 +379,9 @@ export type SmsConfig = {
   codeMaxLength: number
   resendAfterSeconds: number
   expiresAfterSeconds: number
-  challenge?: { type: 'alicom4'; captchaId: string }
+  challenge?:
+    | { type: 'alicom4'; captchaId: string }
+    | ({ type: 'aliyun' } & AliyunLoginConfig)
 }
 
 export type DynamicLoginMethod = {
@@ -286,6 +419,7 @@ export type DynamicLoginStart = {
   flow?: string
   provider?: string
   methodIndex?: number
+  managedLogin?: boolean
   url?: string
   authUrl?: string
   instructions?: string
@@ -326,11 +460,39 @@ export type GenericInteractionStep = {
     optional: boolean
     options: Array<{ value: string; label: string }>
   }>
-  captcha?: GeetestConfig | Alicom4Config | null
-  qr?: { url: string; expiresAt: number } | null
+  captcha?: GeetestConfig | Alicom4Config | AliyunLoginConfig | null
+  qr?: LoginQr | null
 }
 
-export type LoginInteractionStep = SmsInteractionStep | GenericInteractionStep
+export type ManagedInteractionStep = {
+  id: string
+  type: 'managed'
+  provider: string
+  flow: string
+  methodIndex: number
+  status: 'preparing' | 'ready' | 'processing'
+  title: string
+  message: string
+  fields: []
+  expiresAt: number
+  remainingMs: number
+  captcha: null | {
+    engine: 'aliyun'
+    protocol: 'v2'
+    configId: string
+    prefix: string
+    sceneId: string
+    region: string
+  }
+  browser: null | {
+    url: string
+    browserMode: 'external' | 'embedded'
+    manualCallback: boolean
+    callbackInput: 'url'
+  }
+}
+
+export type LoginInteractionStep = SmsInteractionStep | GenericInteractionStep | ManagedInteractionStep
 
 export type DynamicLoginWait = {
   pending?: boolean
@@ -407,7 +569,7 @@ export function submitLoginInteraction(
 export function submitDynamicCallback(
   state: string,
   callbackUrl: string,
-): Promise<{ accountId?: string; accepted?: boolean; hint?: string }> {
+): Promise<{ accountId?: string; accepted?: boolean; retryable?: boolean; nextUrl?: string; hint?: string }> {
   return apiCall('/api/session/login/callback', {
     method: 'POST',
     body: { state, callbackUrl },
@@ -477,6 +639,10 @@ export type CheckinRunResult = {
   succeeded?: number
   alreadyDone?: number
   failed?: number
+  /** 批量没签完时的原因：时间预算用完（`deadline`）或被叫停（`cancelled`）；签完了没有这个键 */
+  stopped?: 'deadline' | 'cancelled'
+  /** 批量没签完时，还有多少个账号没轮到 */
+  remaining?: number
   results?: Array<{
     id?: string
     name?: string
@@ -485,6 +651,15 @@ export type CheckinRunResult = {
     message?: string
     credit?: number | null
   }>
+}
+
+/** 批量没签完时的说明，拼在完成提示后面；签完了是空串 */
+export function checkinStoppedNote(result?: CheckinRunResult | null): string {
+  if (!result?.stopped) return ''
+  const left = result.remaining ?? 0
+  return result.stopped === 'cancelled'
+    ? `，已停止，还有 ${left} 个没轮到`
+    : `，这一轮先停下，还有 ${left} 个没轮到，再点一次接着签`
 }
 
 export function fetchHomeCheckinSummary(signal?: AbortSignal): Promise<CheckinCenterPayload> {
@@ -624,6 +799,88 @@ export function removeModelMapping(payload: {
   return apiCall<ManageView>('/api/models/mappings/remove', { method: 'POST', body: payload })
 }
 
+export type CustomProviderModelRecord = {
+  id: string
+  kind?: string
+  enabled?: boolean
+  reasoning?: string
+  protocol?: string
+  imagesEditStyle?: string
+  capabilities?: Record<string, unknown>
+  supports_image_generation?: boolean
+  supports_image_editing?: boolean
+  supports_embeddings?: boolean
+  supports_rerank?: boolean
+  supports_decisions?: boolean
+  reasoningLevels?: string[] | null
+  pricing?: import('./pricing').ModelPricingInfo | null
+}
+
+export type CustomProviderMappingRecord = {
+  alias: string
+  target: string
+  enabled?: boolean
+  reasoning?: string
+}
+
+export type CustomProviderRecord = CustomProviderSummary
+
+export function createCustomProvider(payload: {
+  name: string
+  protocol: string
+  baseUrl: string
+  urlSuffix?: string
+  presetKey?: string
+  headers?: Record<string, string>
+  anthropicToolType?: string
+  clientEmulation?: string
+  balanceScheme?: string
+  apiKey?: string
+  noAuth?: boolean
+  accountName?: string
+  models?: Array<{ id: string; enabled?: boolean; reasoning?: string; protocol?: string }>
+}): Promise<{ provider?: CustomProviderRecord; account?: Account }> {
+  return apiCall<{ provider?: CustomProviderRecord; account?: Account }>('/api/custom-providers', {
+    method: 'POST',
+    body: payload,
+  })
+}
+
+export function addCustomProviderAccount(payload: {
+  provider: string
+  name?: string
+  apiKey?: string
+  noAuth?: boolean
+}): Promise<{ account?: Account }> {
+  return apiCall<{ account?: Account }>('/api/accounts', {
+    method: 'POST',
+    body: payload,
+  })
+}
+
+export function saveCustomProviderModels(payload: {
+  providerId: string
+  models: Array<{
+    id: string
+    enabled: boolean
+    reasoning: string
+    protocol?: string
+    imagesEditStyle?: string
+    capabilities?: Record<string, unknown>
+  }>
+  mappings: Array<{
+    alias: string
+    target: string
+    enabled: boolean
+    reasoning: string
+  }>
+}): Promise<{ provider?: CustomProviderRecord }> {
+  return apiCall<{ provider?: CustomProviderRecord }>('/api/custom-providers/models', {
+    method: 'POST',
+    body: payload,
+  })
+}
+
 export type ModelTestImage = {
   id: string
   url?: string
@@ -675,6 +932,8 @@ export function testModelOnline(
       | 'rerank'
       | 'decisions'
       | 'systemone'
+      | 'tts'
+      | 'transcription'
   },
   signal?: AbortSignal,
 ): Promise<ModelTestResponse> {
@@ -780,10 +1039,16 @@ export type GatewayKey = {
   masked?: string
   enabled?: boolean
   createdAt?: number
+  expiresAt?: number | null
+  expired?: boolean
   allowedProviders?: string[]
   allowedAccounts?: string[]
   allowedRoutingGroups?: string[]
   allowedModels?: string[]
+  providerListMode?: 'allow' | 'deny'
+  accountListMode?: 'allow' | 'deny'
+  routingGroupListMode?: 'allow' | 'deny'
+  modelListMode?: 'allow' | 'deny'
   maxConcurrent?: number | null
   inFlight?: number
   usageLimit?: KeyUsageLimit | null
@@ -797,6 +1062,7 @@ export type KeysPayload = {
   accounts?: KeyAccountOption[]
   routingGroups?: KeyRoutingGroupOption[]
   modelsByProvider?: Record<string, string[]>
+  created?: GatewayKey
 }
 
 export function fetchKeys(signal?: AbortSignal): Promise<KeysPayload> {
@@ -810,6 +1076,11 @@ export function createKey(payload: {
   allowedAccounts?: string[]
   allowedRoutingGroups?: string[]
   allowedModels: string[]
+  providerListMode?: 'allow' | 'deny'
+  accountListMode?: 'allow' | 'deny'
+  routingGroupListMode?: 'allow' | 'deny'
+  modelListMode?: 'allow' | 'deny'
+  expiresAt?: number | null
   maxConcurrent?: number | null
   usageLimit?: KeyUsageLimit | null
 }): Promise<KeysPayload & { created?: GatewayKey }> {
@@ -825,6 +1096,11 @@ export function updateKey(
     allowedAccounts?: string[]
     allowedRoutingGroups?: string[]
     allowedModels?: string[]
+    providerListMode?: 'allow' | 'deny'
+    accountListMode?: 'allow' | 'deny'
+    routingGroupListMode?: 'allow' | 'deny'
+    modelListMode?: 'allow' | 'deny'
+    expiresAt?: number | null
     maxConcurrent?: number | null
     usageLimit?: KeyUsageLimit | null
   },
@@ -837,6 +1113,13 @@ export function updateKey(
 
 export function deleteKey(id: string): Promise<KeysPayload> {
   return apiCall<KeysPayload>(`/api/keys/${encodeURIComponent(id)}`, { method: 'DELETE' })
+}
+
+export function cloneKey(id: string): Promise<KeysPayload> {
+  return apiCall<KeysPayload>(`/api/keys/${encodeURIComponent(id)}/clone`, {
+    method: 'POST',
+    body: {},
+  })
 }
 
 export function resetKeyUsage(id: string): Promise<KeysPayload> {
@@ -867,10 +1150,20 @@ export type GatewayConfig = {
   apiKeySet?: boolean
   locale?: string | null
   defaultModel?: string | null
+  newAccountsDisabledByDefault?: boolean
 }
 
 export function fetchGatewayConfig(signal?: AbortSignal): Promise<GatewayConfig> {
   return apiCall<GatewayConfig>('/api/config', { signal })
+}
+
+export function saveGatewayConfig(
+  patch: { newAccountsDisabledByDefault?: boolean },
+): Promise<GatewayConfig> {
+  return apiCall<GatewayConfig>('/api/config', {
+    method: 'POST',
+    body: patch,
+  })
 }
 
 export type CustomProviderSummary = {
@@ -879,9 +1172,14 @@ export type CustomProviderSummary = {
   label?: string
   protocol?: string
   baseUrl?: string
+  urlSuffix?: string
+  presetKey?: string
+  enabled?: boolean
   headers?: Record<string, string>
   extraBody?: Record<string, unknown>
   extraBodyMode?: 'default' | 'override' | string
+  models?: CustomProviderModelRecord[]
+  mappings?: CustomProviderMappingRecord[]
 }
 
 export function fetchCustomProviders(signal?: AbortSignal): Promise<{ providers?: CustomProviderSummary[] }> {
@@ -908,6 +1206,7 @@ export type AccountQueryFilters = {
   q?: string
   status?: AccountStatusFilter
   providers?: string[]
+  collapsed?: string[]
   expiry?: AccountExpiryFilter
   usage?: AccountUsageFilter
   offset?: number
@@ -930,6 +1229,8 @@ export type AccountQueryGroup = {
   disabled?: number
   limited?: number
   matched?: number
+  balance?: GroupBalanceData | null
+  dailyBurn?: GroupDailyBurnSummary | null
 }
 
 export type AccountQueryResponse = {
@@ -937,6 +1238,7 @@ export type AccountQueryResponse = {
   counts?: AccountQueryCounts
   groups?: AccountQueryGroup[]
   accounts: Account[]
+  matchedIds?: string[]
   providers?: Array<{ id?: string; label?: string }>
   currentAccountId?: string | null
   currentAccountIds?: Record<string, string | null>
@@ -954,7 +1256,13 @@ export function queryAccounts(
   const { pageSize = 50, offset = 0, ...rest } = filters
   return apiCall<AccountQueryResponse>('/api/accounts/query', {
     method: 'POST',
-    body: { mobile: true, pageSize, offset, ...rest },
+    body: {
+      mobile: true,
+      pageSize,
+      offset,
+      utcOffsetMinutes: -new Date().getTimezoneOffset(),
+      ...rest,
+    },
     signal,
   })
 }

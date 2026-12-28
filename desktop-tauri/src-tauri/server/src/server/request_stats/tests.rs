@@ -173,6 +173,7 @@ fn all_filters_compose_without_losing_the_new_fields() {
         model: Some("wire-model".into()),
         provider: Some("test-provider".into()),
         client: Some("zcode".into()),
+        client_ip: None,
         api_key: Some("key:a".into()),
         production_only: true,
         completed_only: true,
@@ -661,12 +662,16 @@ fn list_query_supports_stream_event_filters_and_stable_summary() {
             reason: "rate limit".into(),
             status: Some(429),
             delay_ms: 500,
+            error: Some("Too Many Requests: quota burst".into()),
         }],
         notice: None,
         body_bytes: None,
         error_policy: None,
         parallel_batch: None,
         parallel_outcome: None,
+        proxy_mode: None,
+        proxy_label: None,
+        proxy_addr: None,
     }];
     stats.record(direct_stream);
 
@@ -1068,4 +1073,587 @@ fn usage_summary_populates_heatmap_cost_range_buckets_and_multiyear_aggregates()
     let all_summary = stats.usage_summary("all", None, None, None, None);
     assert!(all_summary.get("heatmapRange").is_none());
     assert!(all_summary["heatmapMonths"].as_array().unwrap().len() >= 2);
+}
+
+#[test]
+fn local_direct_requests_expose_and_rename_device_name() {
+    use super::record::ORIGIN_LOCAL_DIRECT;
+    use super::{LocalDirectIngestItem, LocalDirectRef};
+
+    let (_dir, stats) = temp_stats();
+    let now = chrono::Utc::now().timestamp_millis();
+
+    let make_item = |req_id: &str, source_key: &str, device_id: &str, device_name: &str, offset_ms: i64| {
+        let mut entry = NewRequestEntry::new("claude-sonnet-4", 200);
+        entry.id = req_id.to_string();
+        entry.ts = Some(now + offset_ms);
+        entry.provider = Some("antigravity".to_string());
+        entry.account_id = "local-direct:antigravity:desktop".to_string();
+        entry.account_name = "桌面版".to_string();
+        entry.origin = ORIGIN_LOCAL_DIRECT.to_string();
+        entry.source = source("antigravity", "local_direct");
+        entry.prompt_tokens = 100;
+        entry.completion_tokens = 50;
+        entry.total_tokens = 150;
+        LocalDirectIngestItem {
+            entry,
+            reference: LocalDirectRef {
+                request_id: req_id.to_string(),
+                agent_id: "antigravity".to_string(),
+                root_kind: "desktop".to_string(),
+                source_key: source_key.to_string(),
+                conversation_id: format!("conv-{req_id}"),
+                conversation_title: "测试会话".to_string(),
+                workspace_uri: String::new(),
+                db_path: String::new(),
+                transcript_path: String::new(),
+                step_index: 1,
+                response_id: String::new(),
+                ts: now + offset_ms,
+                created_at: now + offset_ms,
+                device_id: device_id.to_string(),
+                device_name: device_name.to_string(),
+            },
+        }
+    };
+
+    let report = stats
+        .ingest_local_direct(
+            vec![
+                make_item("ld-home-1", "src-home-1", "pc-home-111", "HOMEPC", 10),
+                make_item("ld-work-1", "src-work-1", "pc-work-222", "WORKPC", 20),
+                make_item("ld-srv-1", "src-srv-1", "", "", 30),
+            ],
+            &[],
+        )
+        .expect("应成功写入本机直连测试记录");
+    assert_eq!(report.inserted, 3);
+
+    let list_page = stats.query_requests(&RequestQuery {
+        list_only: true,
+        limit: Some(10),
+        ..Default::default()
+    });
+    let rows = list_page["entries"].as_array().expect("entries 应为数组");
+    let by_id = |id: &str| rows.iter().find(|r| r["id"] == id).expect("应能找到对应行");
+    assert_eq!(by_id("ld-home-1")["deviceId"], "pc-home-111");
+    assert_eq!(by_id("ld-home-1")["deviceName"], "HOMEPC");
+    assert_eq!(by_id("ld-work-1")["deviceId"], "pc-work-222");
+    assert_eq!(by_id("ld-work-1")["deviceName"], "WORKPC");
+    assert!(by_id("ld-srv-1").get("deviceId").is_none());
+    assert!(by_id("ld-srv-1").get("deviceName").is_none());
+
+    let updated = stats
+        .rename_local_direct_device("pc-home-111", "家里电脑")
+        .expect("改名应成功");
+    assert_eq!(updated, 1);
+
+    let after_page = stats.query_requests(&RequestQuery {
+        list_only: true,
+        limit: Some(10),
+        ..Default::default()
+    });
+    let after_rows = after_page["entries"].as_array().expect("entries 应为数组");
+    let home_row = after_rows.iter().find(|r| r["id"] == "ld-home-1").unwrap();
+    let work_row = after_rows.iter().find(|r| r["id"] == "ld-work-1").unwrap();
+    assert_eq!(home_row["deviceName"], "家里电脑");
+    assert_eq!(work_row["deviceName"], "WORKPC");
+
+    let detail = stats
+        .request_detail(None, Some("ld-home-1"), None)
+        .expect("应能查到详情");
+    assert_eq!(detail["deviceId"], "pc-home-111");
+    assert_eq!(detail["deviceName"], "家里电脑");
+    assert_eq!(detail["localDirect"]["deviceId"], "pc-home-111");
+    assert_eq!(detail["localDirect"]["deviceName"], "家里电脑");
+}
+
+#[test]
+fn client_models_and_client_ips_come_from_daily_and_survive_request_cleanup() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("agent2api.db")).unwrap();
+    let stats = RequestStats::with_db(Some(db.clone()), Retention::default);
+    let now = crate::server::logging::now_ms();
+
+    let mut req1 = entry("ip-1", now);
+    req1.upstream_model = "claude-opus-4-6".into();
+    req1.source = RequestSource {
+        client: "ZCode".into(),
+        client_ip: "10.0.0.8".into(),
+        api_key: ApiKeyIdentity::from_filter("key:a").unwrap(),
+        ..Default::default()
+    };
+    req1.prompt_tokens = 80;
+    req1.completion_tokens = 20;
+    req1.total_tokens = 100;
+    stats.record(req1);
+
+    let mut req2 = entry("ip-2", now + 10);
+    req2.upstream_model = "gemini-4-neon".into();
+    req2.source = RequestSource {
+        client: "ZCode".into(),
+        client_ip: "10.0.0.9".into(),
+        api_key: ApiKeyIdentity::from_filter("key:a").unwrap(),
+        ..Default::default()
+    };
+    req2.prompt_tokens = 40;
+    req2.completion_tokens = 10;
+    req2.total_tokens = 50;
+    stats.record(req2);
+
+    // 清空 requests 明细表后，按天汇总仍能直接给出客户端模型分布与客户端 IP 统计（零扫明细表）
+    db.with_mut(|conn| conn.execute("DELETE FROM requests", [])).unwrap().unwrap();
+
+    let summary = stats.usage_summary("all", None, None, None, None);
+    let ips = summary["clientIps"].as_array().expect("clientIps 应为数组");
+    assert_eq!(ips.len(), 2);
+    assert_eq!(ips[0]["id"], "10.0.0.8");
+    assert_eq!(ips[0]["totalTokens"], 100);
+    assert_eq!(ips[1]["id"], "10.0.0.9");
+    assert_eq!(ips[1]["totalTokens"], 50);
+
+    // 轻量来源明细视图仅返回详情字段，不携带 dailyTrend / heatmap / overview 等重负载
+    let light = stats.usage_source_detail("all", None, None, Some("ZCode"), None);
+    assert!(light.get("dailyTrend").is_none());
+    assert!(light.get("heatmap").is_none());
+    assert!(light.get("overview").is_none());
+    assert_eq!(light["clientDetail"]["id"], "ZCode");
+    assert_eq!(light["clientDetail"]["requests"], 2);
+    assert_eq!(light["clientDetail"]["modelsComplete"], true);
+    let models = light["clientDetail"]["models"].as_array().expect("models 应为数组");
+    assert_eq!(models.len(), 2);
+    assert_eq!(models[0]["model"], "claude-opus-4-6");
+    assert_eq!(models[0]["totalTokens"], 100);
+    assert_eq!(models[1]["model"], "gemini-4-neon");
+    assert_eq!(models[1]["totalTokens"], 50);
+}
+
+#[test]
+fn backfill_source_dimensions_v3_recovers_client_models_and_client_ips() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("agent2api.db")).unwrap();
+    let stats = RequestStats::with_db(Some(db.clone()), Retention::default);
+    let now = crate::server::logging::now_ms();
+    let today = super::clock::date_key(super::clock::day_of(now));
+
+    let mut req = entry("legacy-v2-1", now);
+    req.upstream_model = "gpt-5.4".into();
+    req.source = RequestSource {
+        client: "Codex".into(),
+        client_ip: "192.168.1.23".into(),
+        api_key: ApiKeyIdentity::from_filter("env").unwrap(),
+        ..Default::default()
+    };
+    req.prompt_tokens = 60;
+    req.completion_tokens = 40;
+    req.total_tokens = 100;
+    stats.record(req);
+
+    // 模拟升级前 v2 日报：client_stats 缺少 models，client_ip_stats 为空，source_stats_version = 2
+    let legacy_clients = json!([{
+        "client": "Codex",
+        "label": "",
+        "requests": 1,
+        "successful": 1,
+        "tokens": 100,
+        "promptTokens": 60,
+        "completionTokens": 40,
+        "cacheReadTokens": 0,
+        "tokenDetailsRequests": 1
+    }])
+    .to_string();
+    db.with_mut(|conn| {
+        conn.execute(
+            "UPDATE request_daily SET client_stats = ?1, client_ip_stats = '[]', source_stats_version = 2 WHERE date = ?2",
+            rusqlite::params![legacy_clients, today],
+        )
+    })
+    .unwrap()
+    .unwrap();
+
+    stats.backfill_source_dimensions();
+
+    let version: i64 = db
+        .with(|conn| {
+            conn.query_row(
+                "SELECT source_stats_version FROM request_daily WHERE date = ?1",
+                [&today],
+                |row| row.get(0),
+            )
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(version, super::source::SOURCE_STATS_VERSION);
+
+    let light = stats.usage_source_detail("today", None, None, Some("Codex"), None);
+    assert_eq!(light["clientDetail"]["modelsComplete"], true);
+    assert_eq!(light["clientDetail"]["models"][0]["model"], "gpt-5.4");
+    assert_eq!(light["clientDetail"]["models"][0]["totalTokens"], 100);
+
+    let summary = stats.usage_summary("today", None, None, None, None);
+    assert_eq!(summary["clientIps"][0]["id"], "192.168.1.23");
+    assert_eq!(summary["clientIps"][0]["totalTokens"], 100);
+}
+
+#[test]
+fn local_direct_rescan_repairs_placeholder_model_and_daily_stats() {
+    use super::record::ORIGIN_LOCAL_DIRECT;
+    use super::{LocalDirectIngestItem, LocalDirectRef};
+
+    let (_dir, stats) = temp_stats();
+    let now = crate::server::logging::now_ms();
+
+    let make_item = |req_id: &str,
+                     source_key: &str,
+                     model: &str,
+                     reasoning: &str,
+                     offset_ms: i64| {
+        let mut entry = NewRequestEntry::new(model, 200);
+        entry.id = req_id.to_string();
+        entry.ts = Some(now + offset_ms);
+        entry.provider = Some("antigravity".to_string());
+        entry.client_model = model.to_string();
+        entry.upstream_model = model.to_string();
+        entry.client_reasoning = reasoning.to_string();
+        entry.upstream_reasoning = reasoning.to_string();
+        entry.client_protocol = "gemini".to_string();
+        entry.upstream_protocol = "gemini".to_string();
+        entry.account_id = "local-direct:antigravity:desktop".to_string();
+        entry.account_name = "桌面版".to_string();
+        entry.origin = ORIGIN_LOCAL_DIRECT.to_string();
+        entry.source = source("Antigravity", "local_direct");
+        entry.prompt_tokens = 400_000;
+        entry.completion_tokens = 2_000;
+        entry.total_tokens = 402_000;
+        entry.cache_read_tokens = 390_000;
+        LocalDirectIngestItem {
+            entry,
+            reference: LocalDirectRef {
+                request_id: req_id.to_string(),
+                agent_id: "antigravity".to_string(),
+                root_kind: "desktop".to_string(),
+                source_key: source_key.to_string(),
+                conversation_id: "conv-big".to_string(),
+                conversation_title: "长对话".to_string(),
+                workspace_uri: String::new(),
+                db_path: String::new(),
+                transcript_path: String::new(),
+                step_index: 442,
+                response_id: String::new(),
+                ts: now + offset_ms,
+                created_at: now + offset_ms,
+                device_id: "pc-home".to_string(),
+                device_name: "HOMEPC".to_string(),
+            },
+        }
+    };
+
+    // 1. 首次入库：第一条落成占位模型 antigravity，第二条已有真实模型
+    let first = stats
+        .ingest_local_direct(
+            vec![
+                make_item("ld-ag-bad", "antigravity:desktop:conv-big:r:1", "antigravity", "", 10),
+                make_item("ld-ag-ok", "antigravity:desktop:conv-big:r:2", "claude-sonnet-4", "high", 20),
+            ],
+            &[],
+        )
+        .expect("首次导入应成功");
+    assert_eq!(first.inserted, 2);
+
+    // 预热来源日报缓存，确认修复后会自动失效刷新
+    let before_origin = stats.usage_summary("today", None, None, None, Some("local_direct"));
+    let before_models: Vec<&str> = before_origin["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["model"].as_str())
+        .collect();
+    assert!(before_models.contains(&"antigravity"));
+
+    // 2. 重扫：第一条携带真实模型 gemini-4-neon + xhigh；第二条即便传了别的模型也不应覆盖
+    let second = stats
+        .ingest_local_direct(
+            vec![
+                make_item("ld-ag-bad", "antigravity:desktop:conv-big:r:1", "gemini-4-neon", "xhigh", 10),
+                make_item("ld-ag-ok", "antigravity:desktop:conv-big:r:2", "gemini-2.5-pro", "low", 20),
+            ],
+            &[],
+        )
+        .expect("重扫导入应成功");
+    assert_eq!(second.inserted, 0);
+    assert_eq!(second.deduped_existing, 2);
+
+    let list_page = stats.query_requests(&RequestQuery {
+        list_only: true,
+        limit: Some(10),
+        ..Default::default()
+    });
+    let rows = list_page["entries"].as_array().expect("entries 应为数组");
+    let repaired = rows.iter().find(|r| r["id"] == "ld-ag-bad").unwrap();
+    assert_eq!(repaired["model"], "gemini-4-neon");
+    assert_eq!(repaired["upstreamModel"], "gemini-4-neon");
+    assert_eq!(repaired["clientReasoning"], "xhigh");
+    assert_eq!(repaired["upstreamReasoning"], "xhigh");
+
+    let untouched = rows.iter().find(|r| r["id"] == "ld-ag-ok").unwrap();
+    assert_eq!(untouched["model"], "claude-sonnet-4");
+    assert_eq!(untouched["clientReasoning"], "high");
+
+    // 3. 总日报与按来源日报均不再残留占位模型 antigravity
+    for origin_filter in [None, Some("local_direct")] {
+        let summary = stats.usage_summary("today", None, None, None, origin_filter);
+        let models: Vec<&str> = summary["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["model"].as_str())
+            .collect();
+        assert!(models.contains(&"gemini-4-neon"), "origin={origin_filter:?} models={models:?}");
+        assert!(models.contains(&"claude-sonnet-4"), "origin={origin_filter:?} models={models:?}");
+        assert!(!models.contains(&"antigravity"), "origin={origin_filter:?} models={models:?}");
+    }
+}
+
+#[test]
+fn filter_options_skip_scan_matches_active_rows_and_excludes_cleared() {
+    let (_dir, stats, now) = seed();
+    // 额外写入一条高频 provider/client 及一条仅测试请求，再追加一条随后被 log_cleared 隐藏的记录
+    let mut extra = entry("ok-2", now + 10);
+    extra.provider = Some("other-provider".into());
+    extra.source = RequestSource {
+        client: "zcode".into(),
+        api_key: ApiKeyIdentity {
+            id: "a".into(),
+            name: "主力密钥".into(),
+            source: "key".into(),
+        },
+        ..Default::default()
+    };
+    stats.record(extra);
+    let mut extra3 = entry("ok-3", now + 20);
+    extra3.provider = Some("other-provider".into());
+    extra3.source = source("zcode", "env");
+    stats.record(extra3);
+
+    let mut test_only = entry("test-only", now + 30);
+    test_only.is_test = true;
+    test_only.provider = Some("probe-only".into());
+    test_only.model = "probe-model".into();
+    test_only.upstream_model = "probe-upstream".into();
+    test_only.source = source("zcode", "env");
+    stats.record(test_only);
+
+    let mut cleared = entry("cleared-row", now + 40);
+    cleared.provider = Some("cleared-provider".into());
+    cleared.model = "cleared-model".into();
+    cleared.upstream_model = "cleared-upstream".into();
+    cleared.source = source("cleared-client", "key:cleared");
+    stats.record(cleared);
+    stats.db.as_ref().unwrap().with(|conn| {
+        conn.execute("UPDATE requests SET log_cleared = 1 WHERE id = 'cleared-row'", [])
+    });
+    stats.filters_cache.invalidate();
+
+    let opts = stats.filter_options();
+    let models: Vec<&str> = opts["models"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(models.contains(&"public-model"));
+    assert!(models.contains(&"wire-model"));
+    assert!(models.contains(&"probe-model"));
+    assert!(models.contains(&"probe-upstream"));
+    assert!(!models.contains(&"cleared-model"));
+    assert!(!models.contains(&"cleared-upstream"));
+
+    let providers: Vec<&str> = opts["providers"].as_array().unwrap().iter().filter_map(|v| v["id"].as_str()).collect();
+    // other-provider 在 request_daily 中累计 3 次，应排在 test-provider 之前，且不含 cleared-provider
+    assert_eq!(providers.first().copied(), Some("other-provider"));
+    assert!(providers.contains(&"test-provider"));
+    assert!(providers.contains(&"probe-only"));
+    assert!(!providers.contains(&"cleared-provider"));
+
+    let clients: Vec<&str> = opts["clients"].as_array().unwrap().iter().filter_map(|v| v["value"].as_str()).collect();
+    assert!(clients.contains(&"zcode"));
+    assert!(clients.contains(&"codex"));
+    assert!(clients.contains(&""));
+    assert!(!clients.contains(&"cleared-client"));
+
+    let keys = opts["apiKeys"].as_array().unwrap();
+    let key_vals: Vec<&str> = keys.iter().filter_map(|v| v["value"].as_str()).collect();
+    assert!(key_vals.contains(&"key:a"));
+    assert!(key_vals.contains(&"env"));
+    assert!(key_vals.contains(&"unknown"));
+    assert!(!key_vals.contains(&"key:cleared"));
+    let key_a = keys.iter().find(|v| v["value"] == "key:a").unwrap();
+    assert_eq!(key_a["label"], "主力密钥");
+}
+
+#[test]
+fn usage_summary_embeds_default_top_client_detail_and_bounded_source_detail_filters_days() {
+    let (_dir, stats) = temp_stats();
+    let now = crate::server::logging::now_ms();
+    let old = now - 20 * 24 * 60 * 60 * 1000;
+
+    let mut top = entry("top-now", now);
+    top.source = source("Antigravity", "key:a");
+    top.total_tokens = 500;
+    stats.record(top);
+
+    let mut second = entry("sec-now", now + 1);
+    second.source = source("Codex", "env");
+    second.total_tokens = 100;
+    stats.record(second);
+
+    let mut ancient = entry("old-row", old);
+    ancient.source = source("Antigravity", "key:a");
+    ancient.total_tokens = 9_000;
+    stats.record(ancient);
+
+    let summary = stats.usage_summary("7", None, None, None, None);
+    assert_eq!(summary["clientDetail"]["id"], "Antigravity");
+    assert_eq!(summary["clientDetail"]["totalTokens"], 500);
+    assert_eq!(summary["clientDetail"]["requests"], 1);
+    assert_eq!(summary["clientDetail"]["models"][0]["model"], "wire-model");
+
+    let detail_7d = stats.usage_source_detail("7", None, None, Some("Antigravity"), None);
+    assert_eq!(detail_7d["clientDetail"]["totalTokens"], 500);
+
+    let detail_all = stats.usage_source_detail("all", None, None, Some("Antigravity"), None);
+    assert_eq!(detail_all["clientDetail"]["totalTokens"], 9_500);
+
+    // 显式只查 apiKey 时不误塞默认 clientDetail
+    let by_key = stats.usage_summary("7", None, Some("env"), None, None);
+    assert!(by_key["clientDetail"].is_null());
+    assert_eq!(by_key["apiKeyDetail"]["filterValue"], "env");
+}
+
+#[test]
+fn successful_request_preserves_service_tier_in_list_and_detail() {
+    let (_dir, stats) = temp_stats();
+    let now = crate::server::logging::now_ms();
+
+    let mut ok = entry("tier-200", now);
+    ok.status = 200;
+    ok.route = serde_json::json!({
+        "strategy": "order",
+        "picked": "a1",
+        "ordered": [{"id": "a1"}, {"id": "a2"}, {"id": "a3"}, {"id": "a4"}],
+        "serviceTier": {
+            "requested": "priority",
+            "outbound": "priority",
+            "response": "priority",
+            "adaptation": "passthrough"
+        },
+        "configSnapshot": {
+            "groupId": "grp-1",
+            "members": [{"id": "m1"}, {"id": "m2"}]
+        }
+    });
+    stats.record(ok);
+
+    let mut failed = entry("tier-400", now + 1);
+    failed.status = 400;
+    failed.error = Some("bad request".into());
+    failed.route = serde_json::json!({
+        "strategy": "order",
+        "picked": "a1",
+        "ordered": [{"id": "a1"}, {"id": "a2"}, {"id": "a3"}, {"id": "a4"}],
+        "serviceTier": {
+            "requested": "priority",
+            "outbound": "priority"
+        }
+    });
+    stats.record(failed);
+
+    let page = stats.query_requests(&RequestQuery::default());
+    let items = page["entries"].as_array().expect("items array");
+    let ok_row = items.iter().find(|item| item["id"] == "tier-200").expect("200 row");
+    assert_eq!(ok_row["requestedServiceTier"], "priority");
+    assert_eq!(ok_row["outboundServiceTier"], "priority");
+    assert_eq!(ok_row["responseServiceTier"], "priority");
+    assert_eq!(ok_row["serviceTierAdaptation"], "passthrough");
+    assert_eq!(ok_row["effectiveServiceTier"], "priority");
+
+    let failed_row = items.iter().find(|item| item["id"] == "tier-400").expect("400 row");
+    assert_eq!(failed_row["requestedServiceTier"], "priority");
+    assert_eq!(failed_row["outboundServiceTier"], "priority");
+    assert_eq!(failed_row["effectiveServiceTier"], "priority");
+
+    let ok_detail = stats
+        .request_detail(None, Some("tier-200"), None)
+        .expect("200 detail");
+    assert_eq!(ok_detail["requestedServiceTier"], "priority");
+    assert_eq!(ok_detail["outboundServiceTier"], "priority");
+    assert_eq!(ok_detail["responseServiceTier"], "priority");
+    assert_eq!(ok_detail["serviceTierAdaptation"], "passthrough");
+    assert_eq!(ok_detail["effectiveServiceTier"], "priority");
+    assert_eq!(ok_detail["route"]["compact"], true);
+    assert_eq!(ok_detail["route"]["ordered"].as_array().unwrap().len(), 3);
+    assert!(ok_detail["route"]["configSnapshot"].get("members").is_none());
+    assert_eq!(ok_detail["route"]["serviceTier"]["outbound"], "priority");
+
+    let failed_detail = stats
+        .request_detail(None, Some("tier-400"), None)
+        .expect("400 detail");
+    assert!(failed_detail["route"].get("compact").is_none());
+    assert_eq!(failed_detail["route"]["ordered"].as_array().unwrap().len(), 4);
+    assert_eq!(failed_detail["route"]["serviceTier"]["outbound"], "priority");
+}
+
+#[test]
+fn reprice_narrow_columns_preserve_service_tier_and_vision_compatibility_combinations() {
+    let (_dir, stats) = temp_stats();
+    let now = crate::server::logging::now_ms();
+
+    let mut both = entry("reprice-both", now);
+    both.status = 200;
+    both.route = serde_json::json!({
+        "serviceTier": { "requested": "priority", "outbound": "priority", "response": "priority" },
+        "visionCompatibility": { "mode": "assist_call" }
+    });
+    stats.record(both);
+
+    let mut tier_only = entry("reprice-tier", now + 1);
+    tier_only.status = 200;
+    tier_only.route = serde_json::json!({
+        "serviceTier": { "requested": "priority", "outbound": "priority" }
+    });
+    stats.record(tier_only);
+
+    let mut vision_only = entry("reprice-vision", now + 2);
+    vision_only.status = 200;
+    vision_only.route = serde_json::json!({
+        "visionCompatibility": { "mode": "assist_call" }
+    });
+    stats.record(vision_only);
+
+    let mut neither = entry("reprice-none", now + 3);
+    neither.status = 200;
+    neither.route = serde_json::json!({ "strategy": "order" });
+    stats.record(neither);
+
+    let rows = stats
+        .db
+        .as_ref()
+        .unwrap()
+        .with(|conn| super::sql::select_between_with_row_id(conn, now - 1000, now + 1000, false))
+        .expect("db handle should be available")
+        .expect("narrow reprice query should succeed");
+    let find = |id: &str| {
+        rows.iter()
+            .find(|(_, item)| item.id == id)
+            .map(|(_, item)| item.route.clone())
+            .expect(id)
+    };
+    let r_both = find("reprice-both");
+    assert_eq!(r_both["serviceTier"]["outbound"], "priority");
+    assert_eq!(r_both["visionCompatibility"]["mode"], "assist_call");
+
+    let r_tier = find("reprice-tier");
+    assert_eq!(r_tier["serviceTier"]["outbound"], "priority");
+    assert!(r_tier.get("visionCompatibility").is_none());
+
+    let r_vision = find("reprice-vision");
+    assert_eq!(r_vision["visionCompatibility"]["mode"], "assist_call");
+    assert!(r_vision.get("serviceTier").is_none());
+
+    assert!(find("reprice-none").is_null());
 }

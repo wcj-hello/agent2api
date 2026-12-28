@@ -25,8 +25,8 @@ Agent2API is an **AI routing gateway with Agent client takeover**. It exposes a 
 - 🔌 **Unified model APIs** — OpenAI Chat / Responses / Images and Anthropic Messages, with a unified model catalog; Raccoon, Loomy, ModelScope, WorkBuddy and Doubao Work supply image generation, while Raccoon, Loomy, ModelScope and WorkBuddy also support reference-image editing. Both are available as AI assistant tools
 - 🧭 **AI routing** — model mapping, account priority, load balancing, session affinity and failover in one place
 - 🤖 **Agent client takeover** — manage multiple connection profiles for local clients, import existing settings, preview writes and switch between the gateway and custom services
-- 🧩 **Plugin extensions** — additional providers are installed and updated separately, with regions and quota pools kept isolated. The former foundation packages now include CodeArts chat, official sign-in, managed renewal and benefits; CatPaw chat, tool continuation, image input and authorized live desktop accounts; Doubao Work chat, asynchronous replies, image upload/generation, sign-in, desktop import, check-in and task rewards; and separate MonkeyCode China/International chat tasks, tool bridges, sign-in and daily check-in. MonkeyCode tasks and desktop credential access require explicit permission. Kiro managed sign-in and explicitly enrolled Cline Free renewal remain available. These source implementations have not been verified with live accounts.
-- 🧰 **Web tool emulation** — a shared gateway layer converts tools and their history/results for explicitly declared Zhipu Qingyan, DeepSeek Web and Tabbit models. Enabled by default with an off switch; not native web functionality and not yet verified with live accounts.
+- 🧩 **Plugin extensions** — install and update additional providers, scheduled tasks and usage collectors on demand as standalone plugins, with regions and quota pools kept isolated; sensitive actions such as local credential access or automated tasks require explicit permission
+- 🧰 **Web tool emulation** — a built-in gateway adapter layer provides standard-protocol tool calling and result round-trips for supported web models, enabled by default and toggleable on demand
 - 🛡️ **Egress proxies** — select proxy-pool exits for accounts and update tasks
 - 🔑 **Gateway security** — scoped gateway keys, optional human verification for panel sign-in, and model requests refused by default until a key is configured
 - 📊 **Request reports** — request volume, success rate, token usage, cache hit rate and a 365-day heatmap
@@ -35,7 +35,7 @@ Agent2API is an **AI routing gateway with Agent client takeover**. It exposes a 
 
 ## ❤️ Sponsors
 
-Thanks to Beichen API, IPWO and ProxyLane for sponsoring this project.
+Thanks to Beichen API and IPWO for sponsoring this project.
 
 <table>
 <tr>
@@ -45,10 +45,6 @@ Thanks to Beichen API, IPWO and ProxyLane for sponsoring this project.
 <tr>
 <td width="180" align="center"><a href="https://www.ipwo.net/?code=LQW28BAYK"><img src="./desktop-tauri/ui/assets/sponsors/ipwo.png" alt="IPWO" width="140" /><br /><strong>IPWO Residential IPs</strong></a></td>
 <td><strong>Rotating, static and unlimited residential proxy plans.</strong><br />IPWO offers residential IPs across multiple regions, with country- and city-level targeting and HTTP(S) / SOCKS5 support. Add the proxy address in Agent2API's Network proxy page for use by accounts and service routes.<br /><br /><a href="https://www.ipwo.net/?code=LQW28BAYK"><strong>Explore plans / Get residential IPs ↗</strong></a></td>
-</tr>
-<tr>
-<td width="180" align="center"><a href="https://proxylane.dev/zh-cn/isp-proxies?utm_source=agent2api&utm_medium=partnership&utm_campaign=agent2api_202610&utm_content=github_readme"><picture><source media="(prefers-color-scheme: dark)" srcset="./assets/proxylane-logo-for-dark-bg.png" /><img src="./assets/proxylane-logo-for-light-bg.png" alt="ProxyLane" width="140" /></picture><br /><strong>ProxyLane Static ISP</strong></a></td>
-<td><strong>Dedicated native static residential ISP proxies for AI accounts.</strong><br />IPs come from real home broadband operators with low Scamalytics fraud scores, and each IP is dedicated to you with unlimited traffic starting from $3.90. Add one exit per account on Agent2API's Network proxy page. Use code <code>AGENT2API25</code> for 25% off your first purchase.<br /><br /><a href="https://proxylane.dev/zh-cn/isp-proxies?utm_source=agent2api&utm_medium=partnership&utm_campaign=agent2api_202610&utm_content=github_readme"><strong>Explore plans / Get static IPs ↗</strong></a></td>
 </tr>
 </table>
 

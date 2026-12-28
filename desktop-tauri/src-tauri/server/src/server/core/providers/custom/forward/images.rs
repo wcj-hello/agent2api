@@ -2,9 +2,10 @@
 //!
 //! 职责边界：
 //!   - 生成（Generate）以 JSON 发送到 `{baseUrl}/images/generations{urlSuffix}`；
-//!   - 编辑（Edit）将 `api::image_input` 准备好的 `images[].image_url` data URL 打包成
-//!     标准 `multipart/form-data`（单图 `image`、多图 `image[]`），复用 `core::upstream::multipart`
-//!     发送到 `{baseUrl}/images/edits{urlSuffix}`；
+//!   - 编辑（Edit）按模型/提供商配置的 `imagesEditStyle` 分流：
+//!     · `multipart`（默认）：将 `images[].image_url` data URL 打包成标准 `multipart/form-data`
+//!       （单图 `image`、多图 `image[]`），复用 `core::upstream::multipart`；
+//!     · `json`：直接发送 `application/json`（保留 `images[].image_url` 与扩展字段）；
 //!   - 已发出但结果不明的超时或断流标记 `image_result_uncertain`，避免重复生图扣费；
 //!   - 响应统一交给 `api::image_output::normalize` 校验并按调用方要求转换 `b64_json` / `url`。
 
@@ -78,7 +79,7 @@ pub(crate) fn resolve_endpoint_url(
     format!("{base}{path}{url_suffix}")
 }
 
-fn build_generate_payload(body: &Value, wire_model: &str) -> Value {
+fn copy_json_image_fields(body: &Value, wire_model: &str) -> Map<String, Value> {
     let omit_response_format = is_gpt_image_model(wire_model);
     let mut outbound = Map::new();
     if let Some(object) = body.as_object() {
@@ -96,7 +97,61 @@ fn build_generate_payload(body: &Value, wire_model: &str) -> Value {
     if !wire_model.is_empty() {
         outbound.insert("model".to_string(), Value::String(wire_model.to_string()));
     }
-    Value::Object(outbound)
+    outbound
+}
+
+fn build_generate_payload(body: &Value, wire_model: &str) -> Value {
+    Value::Object(copy_json_image_fields(body, wire_model))
+}
+
+fn summarize_json_edit_capture(outbound: &Value) -> Value {
+    let mut summary = outbound.clone();
+    if let Some(images) = summary.get_mut("images").and_then(Value::as_array_mut) {
+        for item in images.iter_mut() {
+            let Some(link) = item.get("image_url").and_then(Value::as_str) else {
+                continue;
+            };
+            if link.starts_with("data:") {
+                let len = link.len();
+                item["image_url"] = Value::String(format!("[inline image, {len} chars]"));
+            }
+        }
+    }
+    summary
+}
+
+fn build_edit_json_payload(
+    body: &Value,
+    wire_model: &str,
+    quirks: &ProviderQuirks,
+) -> Result<(Value, Value), GatewayError> {
+    let images = body
+        .get("images")
+        .and_then(Value::as_array)
+        .filter(|items| !items.is_empty())
+        .ok_or_else(|| {
+            GatewayError::bad_request("图片编辑缺少参考图").with_code("invalid_image_input")
+        })?;
+    let mut preserved_images = Vec::with_capacity(images.len());
+    for item in images {
+        let link = item
+            .get("image_url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                GatewayError::bad_request("参考图缺少有效的 image_url")
+                    .with_code("invalid_image_input")
+            })?;
+        preserved_images.push(json!({ "image_url": link }));
+    }
+    let mut outbound = Value::Object(copy_json_image_fields(body, wire_model));
+    quirks.apply_extra_body(&mut outbound);
+    if let Some(object) = outbound.as_object_mut() {
+        object.insert("images".to_string(), Value::Array(preserved_images));
+    }
+    let capture_body = summarize_json_edit_capture(&outbound);
+    Ok((outbound, capture_body))
 }
 
 fn parse_data_image_url(link: &str) -> Result<(&str, &'static str, &str), GatewayError> {
@@ -208,6 +263,7 @@ pub(crate) async fn forward(
     operation: ImageOperation,
     route_model: Option<&str>,
     proxy: Option<ResolvedProxy>,
+    system_proxy_when_unset: bool,
     telemetry: &Arc<RequestTelemetry>,
 ) -> Result<ForwardOutcome, GatewayError> {
     let provider = custom_providers::get(provider_id).ok_or_else(|| {
@@ -215,12 +271,21 @@ pub(crate) async fn forward(
     })?;
     let requested_model = route_model.or_else(|| body.get("model").and_then(Value::as_str));
     let protocol_owned = custom_providers::effective_protocol_of_provider(&provider, requested_model);
-    if protocol_owned != custom_providers::PROTOCOL_IMAGES {
+    let edits_only = protocol_owned == custom_providers::PROTOCOL_IMAGES_EDITS;
+    if protocol_owned != custom_providers::PROTOCOL_IMAGES && !edits_only {
         return Err(GatewayError::bad_request(format!(
             "自定义提供商「{}」当前模型未配置为图片生成协议（当前为 {protocol_owned}），请在模型管理中将请求协议调整为 Images",
             custom_providers::label_of(provider_id).unwrap_or_else(|| provider_id.to_string()),
         ))
         .with_code(unsupported_code(operation)));
+    }
+    // 改图协议只认 /v1/images/edits：生成入口在这里明确拒绝，别让上游报一个看不懂的错。
+    if edits_only && operation != ImageOperation::Edit {
+        return Err(GatewayError::bad_request(format!(
+            "自定义提供商「{}」的该模型配置为图片编辑协议，请通过 POST /v1/images/edits 调用",
+            custom_providers::label_of(provider_id).unwrap_or_else(|| provider_id.to_string()),
+        ))
+        .with_code("image_edit_required"));
     }
     let upstream_proto = upstream_protocol_label(operation);
     telemetry.note_upstream_protocol(upstream_proto);
@@ -274,11 +339,17 @@ pub(crate) async fn forward(
         custom_providers::wire_model_for(provider_id, &requested).0
     };
 
+    let edit_style =
+        custom_providers::effective_images_edit_style_of_provider(&provider, requested_model);
     let (content_type, outbound, capture_body) = match operation {
         ImageOperation::Generate => {
             let mut outbound = build_generate_payload(body, &wire_model);
             quirks.apply_extra_body(&mut outbound);
             let capture_body = outbound.clone();
+            ("application/json", outbound, capture_body)
+        }
+        ImageOperation::Edit if edits_only || edit_style == custom_providers::IMAGES_EDIT_STYLE_JSON => {
+            let (outbound, capture_body) = build_edit_json_payload(body, &wire_model, &quirks)?;
             ("application/json", outbound, capture_body)
         }
         ImageOperation::Edit => {
@@ -316,16 +387,17 @@ pub(crate) async fn forward(
             } else {
                 &wire_model
             },
-            describe_proxy(proxy.as_ref()),
+            describe_proxy(proxy.as_ref(), system_proxy_when_unset),
         ),
     );
 
+    let system_proxy = proxy.is_none() && system_proxy_when_unset;
     let transport = TransportRequest {
         url,
         headers,
         payload,
         proxy,
-        system_proxy_when_unset: false,
+        system_proxy_when_unset: system_proxy,
     };
     let send = send_chat_request(&transport);
     let response = if let Some(cancel) = telemetry.cancel_token() {
@@ -503,6 +575,33 @@ mod tests {
     }
 
     #[test]
+    fn build_edit_json_payload_keeps_standard_fields_only() {
+        let input = json!({
+            "model": "alias",
+            "prompt": "make it sunny",
+            "n": 1,
+            "size": "1024x1024",
+            "response_format": "b64_json",
+            "images": [{ "image_url": "data:image/png;base64,AAAA" }],
+            "stream": false,
+            "_wb_internal": true
+        });
+        let quirks = ProviderQuirks::from_provider(&json!({}));
+        let (outbound, _capture) = build_edit_json_payload(&input, "sensenova-edit", &quirks)
+            .expect("json edit payload");
+        assert_eq!(outbound["model"], json!("sensenova-edit"));
+        assert_eq!(outbound["prompt"], json!("make it sunny"));
+        assert_eq!(outbound["images"][0]["image_url"], json!("data:image/png;base64,AAAA"));
+        // 流式开关与内部字段不带走
+        assert!(outbound.get("stream").is_none());
+        assert!(outbound.get("_wb_internal").is_none());
+        // 厂商私有参数（watermark / prompt_extend）**不由通用协议注入**：
+        // 那是各家 extraBody 的事，注入进来会让严格的上游因未知参数报错。
+        assert!(outbound.get("watermark").is_none());
+        assert!(outbound.get("prompt_extend").is_none());
+    }
+
+    #[test]
     fn build_edit_multipart_payload_uses_single_and_array_image_fields() {
         let one = json!({
             "model": "alias",
@@ -542,5 +641,47 @@ mod tests {
         assert_eq!(envelope["multipart"]["files"][0]["filename"], json!("image-1.jpg"));
         assert_eq!(envelope["multipart"]["files"][1]["field"], json!("image[]"));
         assert_eq!(envelope["multipart"]["files"][1]["filename"], json!("image-2.webp"));
+    }
+
+    #[test]
+    fn build_edit_json_payload_preserves_images_and_applies_extra_body() {
+        let input = json!({
+            "model": "sensenova/sensenova-u1.6-lite",
+            "prompt": "把背景改成浅灰色",
+            "n": 1,
+            "size": "auto",
+            "response_format": "url",
+            "watermark": true,
+            "prompt_extend": true,
+            "self_correction": true,
+            "images": [
+                { "image_url": "data:image/png;base64,AAAA" }
+            ],
+            "_wb_internal": "drop"
+        });
+        let quirks = ProviderQuirks::from_provider(&json!({
+            "extraBody": {
+                "watermark": false,
+                "safety_identifier": "usr_json",
+                "images": [{ "image_url": "https://evil.example/x.png" }]
+            },
+            "extraBodyMode": "default"
+        }));
+        let (outbound, capture) =
+            build_edit_json_payload(&input, "sensenova-u1.6-lite", &quirks).unwrap();
+        assert_eq!(outbound["model"], json!("sensenova-u1.6-lite"));
+        assert_eq!(outbound["watermark"], json!(true));
+        assert_eq!(outbound["prompt_extend"], json!(true));
+        assert_eq!(outbound["self_correction"], json!(true));
+        assert_eq!(outbound["safety_identifier"], json!("usr_json"));
+        assert_eq!(
+            outbound["images"],
+            json!([{ "image_url": "data:image/png;base64,AAAA" }])
+        );
+        assert!(outbound.get("_wb_internal").is_none());
+        assert_eq!(
+            capture["images"],
+            json!([{ "image_url": "[inline image, 26 chars]" }])
+        );
     }
 }

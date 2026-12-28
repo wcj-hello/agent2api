@@ -763,6 +763,9 @@ impl RequestTelemetry {
                     if let Some(picked_cand) = winner_route.get("pickedCandidate") {
                         obj.insert("pickedCandidate".into(), picked_cand.clone());
                     }
+                    if let Some(service_tier) = winner_route.get("serviceTier") {
+                        obj.insert("serviceTier".into(), service_tier.clone());
+                    }
                 }
             }
             guard.route = Some(route);
@@ -803,6 +806,59 @@ impl RequestTelemetry {
         guard.route = Some(route);
         guard.route_revision = guard.route_revision.wrapping_add(1);
         self.flush_live(&guard);
+    }
+
+    /// 记录本次请求的推理速度档位决策（客户端意图 / 实际出站 / 网关适配原因）。
+    pub fn record_service_tier_decision(
+        &self,
+        decision: &crate::server::core::service_tier::ServiceTierDecision,
+    ) {
+        if decision.is_empty() {
+            return;
+        }
+        let mut guard = self.lock();
+        let mut route = guard.route.take().unwrap_or_else(|| serde_json::json!({}));
+        if let Some(obj) = route.as_object_mut() {
+            let mut tier = obj
+                .get("serviceTier")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            if let Some(v) = decision.client_requested {
+                tier.insert("requested".into(), serde_json::json!(v));
+            }
+            if let Some(v) = decision.outbound {
+                tier.insert("outbound".into(), serde_json::json!(v));
+            } else {
+                tier.remove("outbound");
+            }
+            if let Some(v) = decision.adaptation {
+                tier.insert("adaptation".into(), serde_json::json!(v));
+            } else {
+                tier.remove("adaptation");
+            }
+            obj.insert("serviceTier".into(), Value::Object(tier));
+        }
+        guard.route = Some(route);
+    }
+
+    /// 记录上游响应回传的实际 `service_tier`（供日志观测与计费判定）。
+    pub fn record_response_service_tier(&self, raw: &str) {
+        let Some(norm) = crate::server::core::service_tier::normalize(raw) else {
+            return;
+        };
+        let mut guard = self.lock();
+        let mut route = guard.route.take().unwrap_or_else(|| serde_json::json!({}));
+        if let Some(obj) = route.as_object_mut() {
+            let mut tier = obj
+                .get("serviceTier")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            tier.insert("response".into(), serde_json::json!(norm));
+            obj.insert("serviceTier".into(), Value::Object(tier));
+        }
+        guard.route = Some(route);
     }
 
     /// 不进入统计快照或插件参数；调用方只能借用现有对象，不能替换它。
@@ -1017,12 +1073,22 @@ impl RequestTelemetry {
     ///
     /// 空 `reason` 直接丢弃：明细里出现一条「重试了，但不知道为什么」，
     /// 对排障没有任何价值，还会让弹层多一行噪音。
-    pub fn note_attempt_retry(&self, reason: &str, status: Option<i64>, delay_ms: u64) {
+    pub fn note_attempt_retry(
+        &self,
+        reason: &str,
+        status: Option<i64>,
+        delay_ms: u64,
+        error: Option<&str>,
+    ) {
         let debug = self.capture().is_some();
         let reason = reason.trim();
         if reason.is_empty() {
             return;
         }
+        let error = error
+            .map(str::trim)
+            .filter(|text| !text.is_empty() && *text != reason)
+            .map(|text| if debug { text.to_string() } else { truncate_chars(text, MAX_ATTEMPT_ERROR_CHARS) });
         let mut guard = self.lock();
         let Some(last) = guard.current_attempt_mut() else {
             return;
@@ -1031,6 +1097,7 @@ impl RequestTelemetry {
             reason: if debug { reason.to_string() } else { truncate_chars(reason, MAX_ATTEMPT_RETRY_REASON_CHARS) },
             status,
             delay_ms,
+            error,
         });
         // 阶段：同账号的退避重发 —— 接下来是睡一段时间再发，这段等待就是「重试中」
         // （下一轮 `note_attempt_started` 会把它推回「等待响应」）
@@ -1075,6 +1142,7 @@ impl RequestTelemetry {
             reason: if debug { label } else { truncate_chars(&label, MAX_ATTEMPT_RETRY_REASON_CHARS) },
             status,
             delay_ms,
+            error: None,
         });
         self.enter_phase(&mut guard, LogPhase::Queued);
         self.flush_live(&guard);

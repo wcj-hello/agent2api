@@ -31,8 +31,9 @@ import {
   type CredentialUploadItem,
 } from '../../../ui-shared/plugin-credential-file'
 import { ZcodeSwitchImportPanel } from './add-zcode-switch-import'
+import { buildRemoteLocalDesktopPayload, canImportRemoteLocalDesktop, filterDynamicLoginMethods } from './remote-desktop-import'
 import {
-  buildCredentialAccountPayload, finalizeBatchImport, isProviderFirstAccount,
+  buildCredentialAccountPayload, finalizeBatchImport,
   resolveBatchImportItems, runCredentialBatchImport,
   type BatchImportFailure, type BatchImportProgress,
 } from './add-dynamic-batch'
@@ -154,8 +155,8 @@ export function DynamicProviderBlock({
   const snapshot = React.useRef({ method, inputs, mode, proxyDraft, noAutoOpen, usesExternalBrowser })
   snapshot.current = { method, inputs, mode, proxyDraft, noAutoOpen, usesExternalBrowser }
   const callbackType = progress.callbackInput ?? method?.callbackInput ?? 'url'
-  // 网页端的粘贴框归 web shim；本岛仅补原生桌面等待态，避免重复回调输入。
-  const manualWaiting = (active || preserveOnHide) && shared().workbuddyDesktop?.platform !== 'web'
+  // 桌面端与网页端统一使用表单内嵌回调输入区，与托管网页登录保持一致体验。
+  const manualWaiting = (active || preserveOnHide)
     && loginView.waiting && method?.type === 'oauth' && !method.reason
     && progress.active === true && progress.provider === provider && Boolean(progress.state)
     && progress.managedLogin !== true && (progress.manualCallback === true || method.manualCallback)
@@ -273,8 +274,13 @@ export function DynamicProviderBlock({
         const locale = window.wbI18n?.locale() || 'zh-CN'
         const result = await accountRequest('GET', `/api/session/login/methods?provider=${encodeURIComponent(provider)}&locale=${encodeURIComponent(locale)}`)
         const parsed = parseMethods(result, provider)
-        if (isRemoteServer) parsed.methods = parsed.methods.filter(method => !method.localOnly)
-        if (!isDesktop) parsed.methods = parsed.methods.filter(method => !method.desktopOnly)
+        parsed.methods = filterDynamicLoginMethods(parsed.methods, {
+          isRemoteServer,
+          isDesktop,
+          provider,
+          platform: shared().workbuddyDesktop?.platform,
+          hasRemoteLocalDesktopReader: typeof shared().workbuddyDesktop?.readLocalDesktopCredentials === 'function',
+        })
         accept(parsed)
       } catch (failure) {
         if (!current) return
@@ -507,6 +513,7 @@ export function DynamicProviderBlock({
     clearCallback()
     progressRef.current = {}
     loginScope.current = null
+    const modelWarning = await settingsRef.current.flushBuiltinModelChanges(provider)
     if (!alive.current) { await shared().wbApp?.refresh?.(); return }
     setProgress({})
     setValues({})
@@ -518,9 +525,9 @@ export function DynamicProviderBlock({
     settings.resetAll()
     setError('')
     const nickname = textOf(result.session?.nickname)
-    const combinedWarning = [result.warning, extraWarning].filter(Boolean).join('\n')
+    const combinedWarning = [result.warning, extraWarning, modelWarning].filter(Boolean).join('\n')
     const mergedResult = combinedWarning ? { ...result, warning: combinedWarning } : result
-    await afterAdd(addedLabelOf(result.account) || nickname, label, mergedResult, provider)
+    await afterAdd(addedLabelOf(result.account) || nickname, label, mergedResult)
     if (combinedWarning) toast(t('账号已添加，但请留意：{warning}', { warning: combinedWarning }), 'warn')
   }
 
@@ -557,7 +564,6 @@ export function DynamicProviderBlock({
       const isBatch = batchItems.length > 1 || batchItems.some(item => item.exportKind === 'multi')
       if (isBatch) {
         const otherFields = Object.fromEntries(Object.entries(fields).filter(([key]) => key !== fileField && key !== 'name'))
-        const wasFirstAccount = isProviderFirstAccount(provider)
         savingRef.current = true
         setSaving(true)
         proxy.setBusy(true)
@@ -572,12 +578,16 @@ export function DynamicProviderBlock({
           isCancelled: () => !alive.current,
           onProgress: next => { if (alive.current) setImportProgress(next) },
         })
+        if (outcome.added + outcome.updated > 0) {
+          const modelWarning = await settingsRef.current.flushBuiltinModelChanges(provider)
+          if (modelWarning && alive.current) toast(modelWarning, 'warn')
+        }
         if (!alive.current) {
           if (outcome.added + outcome.updated > 0) await shared().wbApp?.refresh?.()
           return
         }
         await finalizeBatchImport({
-          provider, label, wasFirstAccount, itemsCount: batchItems.length, uploads, outcome,
+          label, itemsCount: batchItems.length, uploads, outcome,
           onClearAll: () => {
             setValues({}); setUploads([]); setBundlePassword(''); setName(''); setBatchFailures([]); setImportProgress(null)
             settings.resetAll(); setError('')
@@ -630,21 +640,45 @@ export function DynamicProviderBlock({
           }
         }
       } else if (method.type === 'desktop') {
-        payload = {
-          provider,
-          proxy: proxyPayload,
-          ...(remark ? { name: remark } : {}),
-          ...settingsResult.payload,
-          importDesktop: true,
+        if (isRemoteServer) {
+          const reader = shared().workbuddyDesktop?.readLocalDesktopCredentials
+          if (typeof reader !== 'function') {
+            throw new Error(t('当前客户端不支持读取本机客户端登录态'))
+          }
+          savingRef.current = true
+          setSaving(true)
+          proxy.setBusy(true)
+          setError('')
+          setBatchFailures([])
+          const localSnapshot = await reader(provider)
+          if (!alive.current) return
+          payload = buildRemoteLocalDesktopPayload({
+            provider,
+            snapshot: localSnapshot,
+            proxyPayload,
+            remark: remark || undefined,
+            settingsPayload: settingsResult.payload,
+            emptyErrorMessage: t('未读取到有效的本机客户端登录态'),
+          })
+        } else {
+          payload = {
+            provider,
+            proxy: proxyPayload,
+            ...(remark ? { name: remark } : {}),
+            ...settingsResult.payload,
+            importDesktop: true,
+          }
         }
       } else {
         throw new Error(t('此登录方式需要由共享登录桥发起'))
       }
-      savingRef.current = true
-      setSaving(true)
-      proxy.setBusy(true)
-      setError('')
-      setBatchFailures([])
+      if (!savingRef.current) {
+        savingRef.current = true
+        setSaving(true)
+        proxy.setBusy(true)
+        setError('')
+        setBatchFailures([])
+      }
       // API 方法必须进入 account.normalize，不能把 Key/Token 交给 OAuth start。
       const rawResult = await postAccount(payload)
       const normalized = normalizeLoginResult(rawResult)
@@ -759,7 +793,7 @@ export function DynamicProviderBlock({
       || flow.provider !== provider || !flow.state || current.reason
       || !(flow.manualCallback === true || current.manualCallback)) return
     const raw = callbackInputRef.current?.value || ''
-    if (!raw) return
+    if (!raw.trim()) return
     const generation = callbackGeneration.current
     const isCurrent = () => alive.current && callbackGeneration.current === generation
       && progressRef.current.state === flow.state && progressRef.current.provider === provider
@@ -835,7 +869,19 @@ export function DynamicProviderBlock({
       : plannedAccountCount > 1
         ? t('批量导入 {count} 个账号', { count: plannedAccountCount })
         : t('添加账号')
-  const instructions = mergeLoginInstructions(methodsState.instructions, progress.managedLogin ? '' : method?.instructions,
+  const isRemoteLocalDesktop = Boolean(
+    isRemoteServer
+    && method?.type === 'desktop'
+    && canImportRemoteLocalDesktop(
+      provider,
+      shared().workbuddyDesktop?.platform,
+      typeof shared().workbuddyDesktop?.readLocalDesktopCredentials === 'function',
+    ),
+  )
+  const methodInstructions = isRemoteLocalDesktop
+    ? t('读取当前电脑上已登录的客户端账号快照，并导入到远端网关保存。请先在这台电脑的客户端完成登录。')
+    : method?.instructions
+  const instructions = mergeLoginInstructions(methodsState.instructions, progress.managedLogin ? '' : methodInstructions,
     method?.browserMode === 'plugin' && !method.embeddedOnly ? pluginBrowserInstructions(provider) : '',
     loginText(progress.instructions), loginText(progress.hint), loginText(loginView.hint))
   const proxyLocked = locked || loginView.waiting
@@ -885,7 +931,7 @@ export function DynamicProviderBlock({
         await afterAdd('', label, {
           account: importedAccount || undefined,
           ...(extraWarning ? { warning: extraWarning } : {}),
-        }, provider)
+        })
         if (extraWarning) toast(extraWarning, 'warn')
       }} t={t} /> : null}
     {(progress.active && progress.state) || (methodAvailable && method.type === 'sms' && Boolean(method.sms) && !method.reason)
@@ -916,22 +962,25 @@ export function DynamicProviderBlock({
     {progress.userCode ? <p className='plugin-login-local-scope'>{t('设备授权码：{code}', { code: progress.userCode })}</p> : null}
 
     {method && methodsState.phase !== 'loading' ? <section className='plugin-login-content'>
-      {method.localOnly && !method.desktopOnly && !method.embeddedOnly ? <Alert variant='warning'>
-        <AlertTitle>{t('需要网关本机环境')}</AlertTitle>
-        <AlertDescription>{t('“本机”指运行网关的机器，不是打开面板的电脑。远程浏览器也可以发起，但网关本机可能需要安装客户端并已登录；是否可用由网关返回结果决定。')}</AlertDescription>
-      </Alert> : null}
-      {method.manualCallback && manualWaiting ? <p className='plugin-login-note'>{method.callbackInput === 'code'
-        ? t('此方式需要原样提交授权码或令牌；输入会隐藏，不会当作 URL 或 API 凭证解析。提交后仍需等待网关确认。')
-        : t('此方式需要完整回调地址；请原样粘贴，不拆分参数或重建地址。提交后仍需等待网关确认。')}</p> : null}
+      {method.localOnly && !method.desktopOnly && !method.embeddedOnly ? (
+        isRemoteLocalDesktop ? <Alert>
+          <AlertTitle>{t('将读取当前电脑的客户端登录态')}</AlertTitle>
+          <AlertDescription>{t('当前处于远端模式，将直接从这台电脑读取已登录客户端的一次性登录快照，并上传到远端网关保存。')}</AlertDescription>
+        </Alert> : <Alert variant='warning'>
+          <AlertTitle>{t('需要网关本机环境')}</AlertTitle>
+          <AlertDescription>{t('“本机”指运行网关的机器，不是打开面板的电脑。远程浏览器也可以发起，但网关本机可能需要安装客户端并已登录；是否可用由网关返回结果决定。')}</AlertDescription>
+        </Alert>
+      ) : null}
       {resolvedPrompts.error ? <Alert variant='destructive'><AlertDescription>{resolvedPrompts.error}</AlertDescription></Alert> : null}
       {method.reason ? <Alert variant='warning'><AlertDescription>{method.reason}</AlertDescription></Alert> : null}
       <PluginLoginBrowser method={method} provider={provider} desktop={isDesktop}
         value={mode} onChange={setMode} disabled={locked || loginView.waiting} />
-      {(usesExternalBrowser || Boolean(loginView.waiting && progress.active && progress.provider === provider && progress.authUrl)) && !progress.managedLogin ? (
+      {(usesExternalBrowser || Boolean(loginView.waiting && progress.active && progress.provider === provider && (nextAuthUrl || progress.authUrl))) && !progress.managedLogin ? (
         <PluginLoginExternalLink
           id={`${prefix}-auth-url`}
-          url={loginView.waiting && progress.active && progress.provider === provider ? (progress.authUrl || '') : ''}
-          browserOpened={loginView.waiting && progress.active && progress.provider === provider && progress.authUrl ? progress.browserOpened : undefined}
+          url={loginView.waiting && progress.active && progress.provider === provider ? (nextAuthUrl || progress.authUrl || '') : ''}
+          browserOpened={loginView.waiting && progress.active && progress.provider === provider && (nextAuthUrl || progress.authUrl)
+            ? (nextAuthUrl ? false : progress.browserOpened) : undefined}
           disabled={locked || loginView.waiting}
           noAutoOpen={noAutoOpen}
           onNoAutoOpenChange={setNoAutoOpen}
@@ -940,6 +989,41 @@ export function DynamicProviderBlock({
           t={t}
         />
       ) : null}
+      {manualWaiting ? <section className='flex flex-col gap-3 rounded-lg border border-hairline p-3'
+        aria-label={callbackType === 'code' ? t('授权码或令牌（原样提交）') : t('完整回调地址（原样提交）')}>
+        {nextAuthUrl ? <Button variant='outline' className='self-start' disabled={callbackBusy}
+          onClick={() => {
+            if (progressRef.current.active && progressRef.current.provider === provider) void openExternalAuthUrl(nextAuthUrl)
+          }}>{t('打开下一步授权页')}</Button> : null}
+        <p className='text-xs text-muted-foreground'>{callbackType === 'code'
+          ? t('此方式需要原样提交授权码或令牌；输入会隐藏，不会当作 URL 或 API 凭证解析。提交后仍需等待网关确认。')
+          : t('授权完成后如未自动返回，请粘贴本次完整回调地址。打开浏览器不代表登录成功。')}</p>
+        <div className='plugin-login-field'>
+          <Label htmlFor={`${prefix}-callback`}>{callbackType === 'code'
+            ? t('授权码或令牌（原样提交）') : t('完整回调地址（原样提交）')}</Label>
+          <Input key={`${progress.state}:${callbackType}`} id={`${prefix}-callback`} ref={callbackInputRef}
+            type='password' defaultValue=''
+            autoComplete='new-password' spellCheck={false} autoCapitalize='none'
+            disabled={callbackBusy} placeholder={callbackType === 'code'
+              ? t('授权码或令牌（原样提交）') : t('完整回调地址（原样提交）')}
+            onChange={event => {
+              setHasCallback(event.currentTarget.value.trim().length > 0)
+              setCallbackError('')
+              setCallbackNotice('')
+            }}
+            onKeyDown={event => {
+              if (event.key === 'Enter' && !callbackBusy && callbackInputRef.current?.value.trim()) {
+                event.preventDefault()
+                void sendCallback()
+              }
+            }} />
+        </div>
+        <Button variant='outline' disabled={!hasCallback || callbackBusy}
+          onClick={() => void sendCallback()}>{callbackBusy ? <Spinner /> : null}{callbackType === 'code'
+            ? t('提交授权码') : t('提交授权回调')}</Button>
+        {callbackNotice ? <p role='status' className='text-xs text-muted-foreground'>{callbackNotice}</p> : null}
+      </section> : null}
+      {callbackError ? <Alert variant='destructive'><AlertDescription>{callbackError}</AlertDescription></Alert> : null}
       <PluginLoginFields method={method} prompts={formPrompts} values={inputs} prefix={prefix} disabled={locked || loginView.waiting}
         uploads={uploads} onUploads={next => { setUploads(next); setBatchFailures([]); setError('') }} onReading={setReadingFile}
         onChange={(key, value) => {
@@ -972,29 +1056,6 @@ export function DynamicProviderBlock({
         <Button disabled={submitLocked || Boolean(method.reason)}
           onClick={() => void submit()}>{saving ? <Spinner /> : null}{submitLabel}</Button>
       </AddFoot>}
-      {manualWaiting ? <div className='flex flex-col gap-2'>
-        {nextAuthUrl ? <Button variant='outline' className='self-start' disabled={callbackBusy}
-          onClick={() => {
-            if (progressRef.current.active && progressRef.current.provider === provider) void openExternal(nextAuthUrl)
-          }}>{t('打开下一步授权页')}</Button> : null}
-        <Label htmlFor={`${prefix}-callback`}>{callbackType === 'code'
-          ? t('授权码或令牌（原样提交）') : t('完整回调地址（原样提交）')}</Label>
-        <Input key={`${progress.state}:${callbackType}`} id={`${prefix}-callback`} ref={callbackInputRef}
-          type='password' defaultValue=''
-          autoComplete='new-password' spellCheck={false} autoCapitalize='none'
-          disabled={callbackBusy} placeholder={callbackType === 'code'
-            ? t('授权码或令牌（原样提交）') : t('完整回调地址（原样提交）')}
-          onChange={event => {
-            setHasCallback(event.currentTarget.value.length > 0)
-            setCallbackError('')
-            setCallbackNotice('')
-          }} />
-        <Button variant='outline' className='self-start' disabled={!hasCallback || callbackBusy}
-          onClick={() => void sendCallback()}>{callbackBusy ? <Spinner /> : null}{callbackType === 'code'
-            ? t('提交授权码') : t('提交授权回调')}</Button>
-        {callbackNotice ? <p role='status'>{callbackNotice}</p> : null}
-      </div> : null}
-      {callbackError ? <Alert variant='destructive'><AlertDescription>{callbackError}</AlertDescription></Alert> : null}
       {error ? <Alert variant='destructive'><AlertTitle>{diagnostic ? t('登录失败') : t('添加失败')}</AlertTitle>
         <AlertDescription className='whitespace-pre-wrap break-words'>{error}</AlertDescription>
         <PluginLoginDiagnostic diagnostic={diagnostic} />

@@ -162,6 +162,28 @@ impl Call {
         Ok(call)
     }
 
+    pub(super) fn callback_post(
+        task: &LoginTaskHandle,
+        lease: &str,
+        fields: std::collections::BTreeMap<String, String>,
+    ) -> Result<Self, GatewayError> {
+        let call = Self::new(task, Action::Callback, Value::Null)?;
+        let claimed = (|| {
+            let mut state = call.session.state.lock().map_err(|_| unavailable())?;
+            if !call.session.valid() || state.active.as_deref() != Some(call.id.as_str()) { return Err(unavailable()); }
+            let uri = super::loopback::claim_post(&mut state, lease, &call.expected, &fields)?;
+            state.step.as_mut().ok_or_else(unavailable)?.status = "processing";
+            *call.material.value.lock().map_err(|_| unavailable())? = Some(json!({
+                "url": uri,
+                "method": "POST",
+                "fields": fields,
+            }));
+            Ok(())
+        })();
+        if let Err(error) = claimed { call.finish(); return Err(error); }
+        Ok(call)
+    }
+
     pub(super) fn trae_callback(task: &LoginTaskHandle, queued: super::trae::QueuedCallback)
         -> Result<Self, GatewayError> {
         let call = Self::new(task, Action::Callback, Value::Null)?;
@@ -308,19 +330,47 @@ impl Call {
 
     pub(crate) fn validate(&self, provider: &str) -> Result<(), GatewayError> {
         if let Some(source) = &self.session.local_source {
-            if !source.is_current() { return Err(unavailable()); }
+            if !source.is_current() {
+                return Err(super::unavailable_because("call.local_source_revoked", "原面板会话已失效或过期"));
+            }
         }
-        let task = self.task.upgrade().ok_or_else(unavailable)?;
+        let task = self
+            .task
+            .upgrade()
+            .ok_or_else(|| super::unavailable_because("call.task_dropped", "登录任务句柄已释放"))?;
         let current = session(&task)?;
-        let owner = self.owner.upgrade().ok_or_else(unavailable)?;
-        if !Arc::ptr_eq(&current, &self.session) || provider != self.session.provider
+        let owner = self
+            .owner
+            .upgrade()
+            .ok_or_else(|| super::unavailable_because("call.owner_dropped", "登录适配器已释放"))?;
+        if !Arc::ptr_eq(&current, &self.session)
+            || provider != self.session.provider
             || owner.provider_id() != provider
-            || !task.adapter().is_some_and(|adapter| Arc::ptr_eq(&adapter, &owner)) { return Err(unavailable()); }
-        let state = self.session.state.lock().map_err(|_| unavailable())?;
-        if !self.session.valid() || state.active.as_deref() != Some(self.id.as_str()) { return Err(unavailable()); }
+            || !task.adapter().is_some_and(|adapter| Arc::ptr_eq(&adapter, &owner))
+        {
+            return Err(super::unavailable_because("call.session_or_adapter_mismatch", "托管会话或插件适配器已切换"));
+        }
+        let state = self
+            .session
+            .state
+            .lock()
+            .map_err(|_| super::unavailable_because("call.state_lock_poisoned", "托管会话状态锁异常"))?;
+        if !self.session.valid() {
+            return Err(super::unavailable_because("call.session_invalid", "托管会话已取消或过期"));
+        }
+        if state.active.as_deref() != Some(self.id.as_str()) {
+            return Err(super::unavailable_because("call.active_mismatch", "当前托管步骤已被替换或结束"));
+        }
         if let Some(runtime) = &state.runtime {
-            if runtime.stopped.is_cancelled() || !(runtime.alive)() { return Err(unavailable()); }
-        } else if self.action != Action::Start { return Err(unavailable()); }
+            if runtime.stopped.is_cancelled() {
+                return Err(super::unavailable_because("call.runtime_stopped", "插件运行体已停止"));
+            }
+            if !(runtime.alive)() {
+                return Err(super::unavailable_because("call.runtime_not_alive", "插件宿主已停用或换代"));
+            }
+        } else if self.action != Action::Start {
+            return Err(super::unavailable_because("call.runtime_missing", "插件运行体尚未绑定"));
+        }
         Ok(())
     }
 
@@ -349,16 +399,28 @@ impl Call {
     pub(crate) fn with_trae_login_source<R>(&self,
         action: impl FnOnce() -> Result<R, GatewayError>,
     ) -> Result<R, GatewayError> {
-        if !super::trae::applies(self.provider(), self.method_index()) { return Err(unavailable()); }
-        let source = self.session.local_source.as_ref().ok_or_else(unavailable)?;
-        source.with_current(action).ok_or_else(unavailable)?
+        if !super::trae::applies(self.provider(), self.method_index()) {
+            return Err(super::unavailable_because("call.trae_not_applicable", "非 Trae 托管网页登录"));
+        }
+        let source = self
+            .session
+            .local_source
+            .as_ref()
+            .ok_or_else(|| super::unavailable_because("call.trae_source_missing", "缺少面板会话来源"))?;
+        source
+            .with_current(action)
+            .ok_or_else(|| super::unavailable_because("call.trae_source_revoked", "原面板会话已失效或过期"))?
     }
 
     pub(crate) fn runtime_matches(&self, identity: usize, generation: u64) -> Result<(), GatewayError> {
         self.validate(&self.session.provider)?;
-        let state = self.session.state.lock().map_err(|_| unavailable())?;
+        let state = self
+            .session
+            .state
+            .lock()
+            .map_err(|_| super::unavailable_because("call.runtime_state_poisoned", "托管会话状态锁异常"))?;
         if !state.runtime.as_ref().is_some_and(|runtime| runtime.identity == identity && runtime.generation == generation) {
-            return Err(unavailable());
+            return Err(super::unavailable_because("call.runtime_generation_mismatch", "插件运行体实例或代数已变化"));
         }
         Ok(())
     }
@@ -388,7 +450,7 @@ impl Call {
         let proxy = task.context.as_ref().and_then(|context| context.proxy.as_ref());
         Ok(json!({ "provider": self.provider(), "flow": self.flow(), "account": "", "method": "browser",
             "payload": self.options, "interaction": self.expected, "proxy": proxy.map(|proxy| &proxy.resolved),
-            "proxy_override": proxy.is_some() }))
+            "proxy_override": proxy.is_some_and(|proxy| proxy.direct || !proxy.resolved.is_null()) }))
     }
 
     pub(crate) fn context(&self) -> Result<Value, GatewayError> {
@@ -438,6 +500,8 @@ impl Call {
     pub(super) fn finish(&self) {
         if let Ok(mut state) = self.session.state.lock() {
             super::trae::finish_call(self, &mut state);
+            // 未在本轮发布的租约不会再被下一步使用，立即回收避免遗留监听端口。
+            state.leases.retain(|_, lease| lease.step.is_some());
             if state.active.as_deref() == Some(self.id.as_str()) { state.active = None; }
         }
         kiro_exchange::finish(self);
@@ -464,6 +528,45 @@ impl Call {
         let preparing = state.step.as_ref().is_some_and(|step| step.status == "processing"
             && state.callback_step.as_deref() == Some(step.id.as_str()));
         Ok(preparing)
+    }
+
+    /// 仅当当前浏览器步骤的自定义回调配置显式声明 `allow_poll_completion: true` 时，
+    /// 允许 `login.poll` 在用户已打开浏览器步骤后以原子方式收尾并取消未触发的监听租约。
+    pub(super) fn claim_poll_completion(&self) -> Result<bool, GatewayError> {
+        if self.action != Action::Poll || self.published() {
+            return Ok(false);
+        }
+        self.validate(self.provider())?;
+        let mut state = self.session.state.lock().map_err(|_| unavailable())?;
+        if !self.session.valid() || state.active.as_deref() != Some(self.id.as_str()) {
+            return Err(unavailable());
+        }
+        let (step_id, lease_id) = match state.step.as_ref() {
+            Some(step) if step.status == "ready" && step.browser.is_some() => {
+                let Some(lease_id) = step.lease.clone() else { return Ok(false); };
+                (step.id.clone(), lease_id)
+            }
+            _ => return Ok(false),
+        };
+        let allowed = state.leases.get(&lease_id).is_some_and(|lease| {
+            !lease.closed()
+                && !lease.queued
+                && lease.step.as_deref() == Some(step_id.as_str())
+                && lease.generic.as_ref().is_some_and(|rule| rule.allow_poll_completion)
+        });
+        if !allowed {
+            return Ok(false);
+        }
+        if let Some(lease) = state.leases.get_mut(&lease_id) {
+            lease.consumed = true;
+            lease.cancel.cancel();
+            lease.official_state.take();
+        }
+        if let Some(step) = state.step.as_mut() {
+            step.status = "processing";
+        }
+        state.callback_step = Some(step_id);
+        Ok(true)
     }
 
     pub(super) fn published_browser(&self) -> Result<bool, GatewayError> {
@@ -533,8 +636,12 @@ impl Call {
         let mut state = self.session.state.lock().map_err(|_| unavailable())?;
         if !self.session.valid() || state.active.as_deref() != Some(self.id.as_str())
             || state.step.as_ref().is_none_or(|step| step.id != self.expected) { return Err(unavailable()); }
+        if state.transitions >= super::MAX_MANAGED_STEPS {
+            return Err(GatewayError::with_status(409, "托管登录步骤切换次数已达上限，请重新发起"));
+        }
         let step = super::step::build(params, &self.session, &mut state, options)?;
         let public = step.public(&self.session);
+        state.transitions = state.transitions.saturating_add(1);
         state.callback_step = None;
         state.step = Some(step);
         self.published.store(true, Ordering::Release);
@@ -549,11 +656,23 @@ impl Call {
     pub(crate) async fn open_loopback(&self, params: &Value,
         options: &crate::server::core::plugin_host::wasm::manifest::Options) -> Result<Value, GatewayError> {
         self.validate(self.provider())?;
-        if self.published() || !matches!(self.action, Action::Start | Action::Captcha)
-            || self.action == Action::Captcha && !self.material.taken.load(Ordering::Acquire)
-                && !(self.provider() == "autoclaw-intl" && self.method_index() == 0
-                    && params["profile"] == "autoclaw-intl.zai.v1") {
+        let untaken_allowed = self.action == Action::Captcha
+            && self.provider() == "autoclaw-intl"
+            && self.method_index() == 0
+            && params["profile"] == "autoclaw-intl.zai.v1";
+        if self.published()
+            || !matches!(self.action, Action::Start | Action::Captcha | Action::Callback)
+            || matches!(self.action, Action::Captcha | Action::Callback)
+                && !self.material.taken.load(Ordering::Acquire)
+                && !untaken_allowed
+        {
             return Err(GatewayError::with_status(403, "当前登录步骤不能申请回调监听"));
+        }
+        {
+            let state = self.session.state.lock().map_err(|_| unavailable())?;
+            if state.transitions >= super::MAX_MANAGED_STEPS {
+                return Err(GatewayError::with_status(409, "托管登录步骤切换次数已达上限，请重新发起"));
+            }
         }
         super::loopback::open(self, params, options).await
     }

@@ -10,8 +10,6 @@
  *     并在 Base URL 下方实时预览完整请求地址、提示重复路径并支持一键清理；
  *   · 转发行为 / 查询设置（含余额查询方案凭证）/ 限制器 / 网络：由右侧分栏统管，
  *     提交时一并校验并落库；
- *   · 创建自定义提供商或其首个（且尚未配置模型的）账号成功后，自动弹出
- *     「获取模型」窗口拉取上游模型列表，省去再切到模型管理手动获取的步骤。
  */
 
 import * as React from 'react'
@@ -39,7 +37,6 @@ import {
 } from '@ui'
 
 import {
-  accountCountOf,
   clearFields,
   describeError,
   draftProps,
@@ -53,10 +50,12 @@ import { AccountSettingsIcon, SettingGroup } from './accounts-settings-fields'
 import { CustomProviderPayloadFields } from './custom-provider-advanced-fields'
 import {
   headersRecordToRows,
+  normalizeImagesEditStyle,
   parseExtraBodyDraft,
   parseHeaderRows,
   type CustomHeaderRow,
   type ExtraBodyMode,
+  type ImagesEditStyle,
 } from '../../../ui-shared/custom-provider-payload'
 import { customProtocolLabel, previewCustomEndpointUrl } from './models-custom-source'
 import { DuplicateProviderDialog } from './add-provider-duplicate-dialog'
@@ -74,7 +73,7 @@ const MAX_NAME_CHARS = 64
 const MAX_ACCOUNT_NAME_CHARS = 100
 
 /** Base URL 的填法：Anthropic / Gemini 走根地址，OpenAI 兼容要带 /v1（后端按协议拼路径） */
-const BASE_HINT_OPENAI = t('OpenAI 兼容填到 /v1；无需追加 /chat/completions、/responses、/embeddings、/rerank、/decisions 或 /systemone')
+const BASE_HINT_OPENAI = t('OpenAI 兼容填到 /v1；无需追加 /chat/completions、/responses、/embeddings、/rerank、/decisions、/systemone、/audio/speech 或 /audio/transcriptions')
 const BASE_HINT_ANTHROPIC = t('Anthropic 协议填根地址（无需追加 /v1/messages）')
 const BASE_HINT_GEMINI = t('Gemini 协议填根地址（无需追加 /v1beta/models）')
 const BASE_PLACEHOLDER_OPENAI = 'https://open.bigmodel.cn/api/paas/v4'
@@ -92,6 +91,10 @@ const FALLBACK_PROTOCOLS = [
   { value: 'rerank', label: 'Rerank (/rerank)' },
   { value: 'decisions', label: 'OpenAI - Decisions (/decisions)' },
   { value: 'systemone', label: 'System One (/systemone)' },
+  { value: 'images_edits', label: 'OpenAI - Images Edit (/images/edits, JSON)' },
+  { value: 'tts', label: 'OpenAI - Speech (/audio/speech)' },
+  { value: 'gemini_tts', label: 'Gemini - Speech (/audio/speech, 翻译)' },
+  { value: 'transcription', label: 'OpenAI - Transcription (/audio/transcriptions)' },
 ]
 
 const PROTOCOL_ID = 'custom-protocol-select'
@@ -115,17 +118,23 @@ let createPayloadDraft: {
   headers: CustomHeaderRow[]
   extraBodyText: string
   extraBodyMode: ExtraBodyMode
+  imagesEditStyle: ImagesEditStyle
 } = {
   headers: [],
   extraBodyText: '',
   extraBodyMode: 'default',
+  imagesEditStyle: 'multipart',
 }
 
-function resetCreatePayloadDraft(headers: CustomHeaderRow[] = []): void {
+function resetCreatePayloadDraft(
+  headers: CustomHeaderRow[] = [],
+  imagesEditStyle: ImagesEditStyle = 'multipart',
+): void {
   createPayloadDraft = {
     headers,
     extraBodyText: '',
     extraBodyMode: 'default',
+    imagesEditStyle,
   }
 }
 
@@ -160,8 +169,8 @@ function detectTrailingEndpoint(baseUrl: string, protocol: string): string | nul
     }
     return null
   }
-  if (/\/(?:chat\/completions|responses|messages|images\/generations|images\/edits|embeddings|rerank|decisions|systemone)$/i.test(trimmed)) {
-    return trimmed.replace(/\/(?:chat\/completions|responses|messages|images\/generations|images\/edits|embeddings|rerank|decisions|systemone)$/i, '')
+  if (/\/(?:chat\/completions|responses|messages|images\/generations|images\/edits|embeddings|rerank|decisions|systemone|audio\/speech|audio\/transcriptions)$/i.test(trimmed)) {
+    return trimmed.replace(/\/(?:chat\/completions|responses|messages|images\/generations|images\/edits|embeddings|rerank|decisions|systemone|audio\/speech|audio\/transcriptions)$/i, '')
   }
   return null
 }
@@ -179,24 +188,12 @@ async function runSubmit(setBusy: (value: boolean) => void, task: () => Promise<
   }
 }
 
-/** 添加成功后的统一收尾：关弹窗、刷新目录与账号列表、提示，并在首次添加时自动弹出模型获取窗口 */
-async function afterCustomAdd(
-  message: string,
-  autoFetchTarget?: { providerId: string; name: string },
-): Promise<void> {
+/** 添加成功后关闭添加弹窗并刷新提供商与账号目录；模型目录单独按需刷新。 */
+async function afterCustomAdd(message: string): Promise<void> {
   shared().wbAddAccountModal?.close?.()
   await shared().wbProviders?.refreshCustom?.()
   await shared().wbApp?.refresh?.()
   toast(message)
-  if (autoFetchTarget?.providerId) {
-    shared().wbModelsFetchModal?.open?.({
-      providerId: autoFetchTarget.providerId,
-      custom: true,
-      name: autoFetchTarget.name || autoFetchTarget.providerId,
-      autoFetch: true,
-      onDone: () => { shared().wbModelsPanel?.render?.() },
-    })
-  }
 }
 
 /* ─── 「无需鉴权」状态草稿与凭证分组 ─────────────── */
@@ -321,6 +318,7 @@ export function CustomProviderBlock({
   const [createHeaders, setCreateHeaders] = React.useState<CustomHeaderRow[]>(() => createPayloadDraft.headers)
   const [createExtraBodyText, setCreateExtraBodyText] = React.useState(() => createPayloadDraft.extraBodyText)
   const [createExtraBodyMode, setCreateExtraBodyMode] = React.useState<ExtraBodyMode>(() => createPayloadDraft.extraBodyMode)
+  const [createImagesEditStyle, setCreateImagesEditStyle] = React.useState<ImagesEditStyle>(() => createPayloadDraft.imagesEditStyle)
   const [advancedOpen, setAdvancedOpen] = React.useState(false)
 
   const list = React.useMemo(() => customList(), [version])
@@ -339,6 +337,7 @@ export function CustomProviderBlock({
       setCreateHeaders([])
       setCreateExtraBodyText('')
       setCreateExtraBodyMode('default')
+      setCreateImagesEditStyle('multipart')
       setAdvancedOpen(false)
     }
   }, [mode, presetKey, showToken])
@@ -349,6 +348,7 @@ export function CustomProviderBlock({
     if (!preset) return
     const presetNoAuth = preset.account?.noAuth === true
     const presetHeaders = headersRecordToRows(preset.quirks?.headers)
+    const presetEditStyle = normalizeImagesEditStyle(preset.quirks?.imagesEditStyle)
     setDraftValue(NAME_ID, preset.baseUrl ? preset.name : '')
     setDraftValue(BASEURL_ID, preset.baseUrl || '')
     setBaseUrlDraft(preset.baseUrl || '')
@@ -360,10 +360,11 @@ export function CustomProviderBlock({
     writeNoAuthDraft(NOAUTH_ID, presetNoAuth)
     setBaseHintOverride(preset.hint || '')
     setBasePlaceholderOverride(preset.placeholder || '')
-    resetCreatePayloadDraft(presetHeaders)
+    resetCreatePayloadDraft(presetHeaders, presetEditStyle)
     setCreateHeaders(presetHeaders)
     setCreateExtraBodyText('')
     setCreateExtraBodyMode('default')
+    setCreateImagesEditStyle(presetEditStyle)
     setAdvancedOpen(false)
   }, [mode, presetKey, providerHint, showToken])
 
@@ -523,7 +524,9 @@ export function CustomProviderBlock({
             <AccountSettingsIcon name='sliders' />
             <span>{t('自定义请求头与请求体')}</span>
             <small>
-              {createHeaders.some(row => row.key.trim() || row.value.trim()) || createExtraBodyText.trim()
+              {createHeaders.some(row => row.key.trim() || row.value.trim())
+                || createExtraBodyText.trim()
+                || createImagesEditStyle === 'json'
                 ? t('已配置')
                 : t('可选')}
             </small>
@@ -546,6 +549,11 @@ export function CustomProviderBlock({
               onExtraBodyModeChange={next => {
                 setCreateExtraBodyMode(next)
                 createPayloadDraft = { ...createPayloadDraft, extraBodyMode: next }
+              }}
+              imagesEditStyle={createImagesEditStyle}
+              onImagesEditStyleChange={next => {
+                setCreateImagesEditStyle(next)
+                createPayloadDraft = { ...createPayloadDraft, imagesEditStyle: next }
               }}
             />
           </CollapsibleContent>
@@ -612,11 +620,38 @@ export function CustomProviderBlock({
   )
 }
 
+/** 供「模型列表」分栏在新建自定义提供商时读取当前表单连接草稿以代拉上游模型 */
+export function readCustomCreateDraft(): {
+  protocol: string
+  baseUrl: string
+  apiKey: string
+  noAuth: boolean
+  headers?: Record<string, string>
+  headersError?: string
+} {
+  const protocol = readField(PROTOCOL_ID) || protocolOptions()[0].value
+  const baseUrl = readField(BASEURL_ID)
+  const apiKey = readField(APIKEY_ID)
+  const noAuth = readNoAuthDraft(NOAUTH_ID)
+  const headersResult = parseHeaderRows(createPayloadDraft.headers, t)
+  if ('error' in headersResult) {
+    return { protocol, baseUrl, apiKey, noAuth, headersError: headersResult.error }
+  }
+  return {
+    protocol,
+    baseUrl,
+    apiKey,
+    noAuth,
+    ...(Object.keys(headersResult.headers).length ? { headers: headersResult.headers } : {}),
+  }
+}
+
 /* ─── 底部操作条上的主按钮 ─────────────────── */
 
 type FootContext = {
   presetKey: string
   providerId: string
+  customModelIds: string[]
   setBusy: (value: boolean) => void
   setHint: (message: string) => void
   setDuplicates: (providers: CustomProviderRecord[]) => void
@@ -719,9 +754,6 @@ async function submitCreate(context: FootContext, allowDuplicate = false, target
       toast(t('该提供商已不存在或地址已变更，请重新选择'), 'err')
       return
     }
-    const targetWasFirstAndEmpty = target
-      ? accountCountOf(target.id) === 0 && !(target.models?.length)
-      : false
 
     const payload: Record<string, unknown> = target ? { provider: target.id } : { name, protocol, baseUrl }
     if (!target) {
@@ -733,9 +765,13 @@ async function submitCreate(context: FootContext, allowDuplicate = false, target
         payload.extraBody = validatedExtraBody
         payload.extraBodyMode = createPayloadDraft.extraBodyMode
       }
+      payload.imagesEditStyle = createPayloadDraft.imagesEditStyle
       if (quirks.anthropicToolType) payload.anthropicToolType = quirks.anthropicToolType
       if (preset?.clientEmulation) payload.clientEmulation = preset.clientEmulation
       if (createScheme) payload.balanceScheme = createScheme
+      if (context.customModelIds.length > 0) {
+        payload.models = context.customModelIds.map(id => ({ id, enabled: true, reasoning: '' }))
+      }
     }
     // 合并右侧分栏配置（启用态 / 失败换号 / 并发 / UA / 自动查询与查询凭证 / 限制器 / 代理）
     Object.assign(payload, settingsResult.payload)
@@ -751,6 +787,15 @@ async function submitCreate(context: FootContext, allowDuplicate = false, target
       const data = (await shared().wbProviders?.customRequest?.(
         'POST', target ? '/api/accounts' : '/api/custom-providers', payload,
       )) as { provider?: { id?: string; name?: string }; account?: { name?: string }; created?: boolean } | null
+      const selectedModelIds = [...context.customModelIds]
+      if (target && selectedModelIds.length > 0) {
+        try {
+          await shared().wbProviders?.refreshCustom?.()
+          await shared().wbModelsCustom?.addModels?.(target.id, selectedModelIds)
+        } catch {
+          toast(t('账号已添加，但部分所选模型未能写入，请在模型管理中重新添加'), 'warn')
+        }
+      }
       clearFields([NAME_ID, BASEURL_ID, APIKEY_ID])
       writeNoAuthDraft(NOAUTH_ID, false)
       resetCreatePayloadDraft()
@@ -758,12 +803,7 @@ async function submitCreate(context: FootContext, allowDuplicate = false, target
       const message = target
         ? addedMessage(data?.account?.name || target.name || '', data?.created)
         : t('✅ 已创建自定义提供商「{name}」并添加账号', { name: data?.provider?.name || name })
-      const fetchTarget = !target && data?.provider?.id
-        ? { providerId: data.provider.id, name: data.provider.name || name }
-        : (target && targetWasFirstAndEmpty
-          ? { providerId: target.id, name: target.name || name }
-          : undefined)
-      await afterCustomAdd(message, fetchTarget)
+      await afterCustomAdd(message)
     } catch (error) {
       showSubmitError(context, error)
     }
@@ -805,7 +845,6 @@ async function submitExisting(context: FootContext): Promise<void> {
   const proxyPayload = resolveProxyPayload(context)
   if (proxyPayload === 'error') return
 
-  const wasFirstAndEmpty = accountCountOf(providerId) === 0 && !(selectedProvider.models?.length)
 
   await runSubmit(context.setBusy, async () => {
     const payload: Record<string, unknown> = { provider: providerId }
@@ -820,15 +859,21 @@ async function submitExisting(context: FootContext): Promise<void> {
       const data = (await shared().wbProviders?.customRequest?.(
         'POST', '/api/accounts', payload,
       )) as { account?: { name?: string }; created?: boolean } | null
+      const selectedModelIds = [...context.customModelIds]
+      if (selectedModelIds.length > 0) {
+        try {
+          await shared().wbProviders?.refreshCustom?.()
+          await shared().wbModelsCustom?.addModels?.(providerId, selectedModelIds)
+        } catch {
+          toast(t('账号已添加，但部分所选模型未能写入，请在模型管理中重新添加'), 'warn')
+        }
+      }
       clearFields([EXISTING_APIKEY_ID, EXISTING_NAME_ID])
       writeNoAuthDraft(EXISTING_NOAUTH_ID, false)
       context.resetSettings()
       const providerName = selectedProvider.name || ''
       const label = data?.account?.name || providerName
-      const fetchTarget = wasFirstAndEmpty
-        ? { providerId, name: providerName || providerId }
-        : undefined
-      await afterCustomAdd(addedMessage(label, data?.created), fetchTarget)
+      await afterCustomAdd(addedMessage(label, data?.created))
     } catch (error) {
       showSubmitError(context, error)
     }
@@ -862,6 +907,7 @@ export function CustomFootActions({
   const context: FootContext = {
     presetKey,
     providerId,
+    customModelIds: settings.customModelIds,
     setBusy,
     setHint,
     setDuplicates,

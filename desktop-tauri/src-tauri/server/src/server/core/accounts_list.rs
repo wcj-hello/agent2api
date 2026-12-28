@@ -63,6 +63,7 @@ pub fn summary(store: &AccountStore) -> Value {
         }
     }
     snapshot["summary"] = json!(counts);
+    snapshot["providerGroups"] = json!(*crate::server::config::provider_groups_settings());
     snapshot
 }
 
@@ -180,13 +181,18 @@ pub fn page(store: &AccountStore, query: &AccountListQuery, ids_only: bool) -> V
     } else {
         display.into_iter().skip(offset).take(size).collect()
     };
-    let antigravity_local_active = if !query.mobile
+    let has_antigravity_local = !query.mobile
         && plugin_host::wasm::desktop_launch::host_supported().is_ok()
         && page_accounts
             .iter()
-            .any(|account| routing::provider_of(account) == "antigravity")
-    {
+            .any(|account| routing::provider_of(account) == "antigravity");
+    let antigravity_local_active = if has_antigravity_local {
         plugin_host::wasm::antigravity_acp::detect_local_active_accounts(store)
+    } else {
+        HashMap::new()
+    };
+    let antigravity_local_isolated = if has_antigravity_local {
+        plugin_host::wasm::desktop_launch::isolated::running_accounts_for("antigravity")
     } else {
         HashMap::new()
     };
@@ -200,6 +206,9 @@ pub fn page(store: &AccountStore, query: &AccountListQuery, ids_only: bool) -> V
         }
         if let Some(clients) = antigravity_local_active.get(&id).filter(|list| !list.is_empty()) {
             account["localActiveClients"] = json!(clients);
+        }
+        if let Some(isolated_clients) = antigravity_local_isolated.get(&id).filter(|list| !list.is_empty()) {
+            account["localIsolatedClients"] = json!(isolated_clients);
         }
         account["detailsLoaded"] = Value::Bool(true);
         account
@@ -293,5 +302,22 @@ fn usage_state(account: &Value, record: Option<&usage_records::UsageRecord>) -> 
         }
         Some(record) if record.usage.is_some() => "has",
         _ => "unqueried",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn summary_and_visible_accounts_include_provider_groups() {
+        let store = AccountStore::with_db(None);
+        let expected = json!(*crate::server::config::provider_groups_settings());
+
+        let index_snapshot = summary(&store);
+        assert_eq!(index_snapshot.get("providerGroups"), Some(&expected));
+
+        let full_snapshot = store.list_visible_accounts();
+        assert_eq!(full_snapshot.get("providerGroups"), Some(&expected));
     }
 }

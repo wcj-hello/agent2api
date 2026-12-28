@@ -1,7 +1,7 @@
 //! 定时任务后台调度、手动执行/停止并发守卫、交互按钮执行与编辑器试跑。
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -24,6 +24,31 @@ struct RunningHandle {
 fn running_registry() -> &'static Mutex<HashMap<String, RunningHandle>> {
     static REGISTRY: OnceLock<Mutex<HashMap<String, RunningHandle>>> = OnceLock::new();
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+static ACTIVE_PREVIEWS: AtomicUsize = AtomicUsize::new(0);
+
+struct PreviewRunGuard;
+
+impl PreviewRunGuard {
+    fn enter() -> Self {
+        ACTIVE_PREVIEWS.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for PreviewRunGuard {
+    fn drop(&mut self) {
+        ACTIVE_PREVIEWS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+pub fn has_running_jobs() -> bool {
+    ACTIVE_PREVIEWS.load(Ordering::Acquire) > 0
+        || running_registry()
+            .lock()
+            .map(|map| !map.is_empty())
+            .unwrap_or(false)
 }
 
 struct RunningGuard {
@@ -249,11 +274,15 @@ pub async fn preview_plugin(
 ) -> Result<SandboxOutcome, String> {
     let plugin = super::types::validate_and_normalize_plugin(plugin)?;
     let timeout = plugin.default_timeout.clamp(1, 60);
-    let proxy_id = if proxy_id.trim() == "direct" {
+    let trimmed_proxy = proxy_id.trim();
+    let proxy_id = if trimmed_proxy.is_empty() || trimmed_proxy.eq_ignore_ascii_case("system") {
         String::new()
+    } else if trimmed_proxy.eq_ignore_ascii_case("direct") {
+        "direct".to_string()
     } else {
-        proxy_id.trim().to_string()
+        trimmed_proxy.to_string()
     };
+    let _preview_guard = PreviewRunGuard::enter();
     let outcome = sandbox::execute(SandboxInput {
         plugin,
         job_id: "__preview__".to_string(),

@@ -67,8 +67,33 @@
 //! 存储与管理 API、账号接入、**模型清单存储 + 目录/路由接线 + Chat
 //! Completions 协议转发**（转发实现见 `providers::custom::forward`）。
 //! `is_custom_provider_id` / `protocol_of` / `wire_model_for` 是转发层的
-//! 判据入口；`responses` / `anthropic` 两种协议的转换器尚未实现 —— 配置可以
-//! 保存，转发时报 400（见 `providers::custom::forward` 的分派骨架）。
+//! 判据入口。
+//!
+//! ── 协议清单与各协议的端点 ──────────────────────────────────
+//! 协议是**记录的属性**（见 `PROTOCOLS`）：同一家可以按模型覆盖协议，
+//! 实际生效的协议由 `effective_protocol_of_provider` 解析（模型级 > 模板
+//! 推导 > 提供商默认）。协议决定两件事：转发层用哪种形状说话、网关对外
+//! 暴露哪个端点。
+//!
+//! | 协议 | 上游形状 | 网关端点 |
+//! |---|---|---|
+//! | `chat_completions` | OpenAI Chat Completions | `/v1/chat/completions` |
+//! | `responses` | OpenAI Responses | `/v1/responses` |
+//! | `anthropic` | Anthropic Messages | `/v1/messages` |
+//! | `gemini` | Google Gemini | `/v1/chat/completions`（翻译） |
+//! | `images` | OpenAI Images（multipart） | `/v1/images/{generations,edits}` |
+//! | `images_edits` | OpenAI Images 改图（**JSON 体**） | `/v1/images/edits` |
+//! | `embeddings` | OpenAI Embeddings | `/v1/embeddings` |
+//! | `rerank` | Rerank | `/v1/rerank` |
+//! | `decisions` / `systemone` | OpenAI Decisions / System One | `/v1/decisions` / `/v1/systemone` |
+//! | `tts` | OpenAI Speech（**标准透传**） | `/v1/audio/speech` |
+//! | `gemini_tts` | Gemini `generateContent` + AUDIO（**翻译**） | `/v1/audio/speech` |
+//! | `transcription` | OpenAI Audio Transcriptions（multipart 透传） | `/v1/audio/transcriptions` |
+//!
+//! `tts` 与 `gemini_tts` 是**两件事**：前者请求体原样转发、响应音频原样
+//! 回来（上游本身就是 OpenAI 兼容 TTS 时选它）；后者由网关翻译成 Gemini 的
+//! `generateContent`（原生 Gemini TTS 选它）。混用会让本该透传的上游被改写
+//! 而报错。
 
 mod bindings;
 mod presets;
@@ -115,8 +140,15 @@ pub const PROTOCOL_RESPONSES: &str = "responses";
 pub const PROTOCOL_ANTHROPIC: &str = "anthropic";
 /// 协议枚举：Google Gemini (`v1beta`)
 pub const PROTOCOL_GEMINI: &str = "gemini";
-/// 协议枚举：OpenAI Images（/v1/images/generations 与 /v1/images/edits）
+/// 协议枚举：OpenAI Images（/v1/images/generations 与 /v1/images/edits，multipart）
 pub const PROTOCOL_IMAGES: &str = "images";
+/// 协议枚举：OpenAI Images 改图（**JSON 体**，只走 /v1/images/edits）
+///
+/// 与 `PROTOCOL_IMAGES` 的区别只有请求体形状：标准协议发 multipart
+/// （OpenAI 形状），本协议发 JSON `{model, images:[{image_url}], prompt, …}`
+/// —— 部分上游（如商汤）的改图接口只认 JSON。生成入口对本协议一律拒绝
+/// （`image_edit_required`）。
+pub const PROTOCOL_IMAGES_EDITS: &str = "images_edits";
 /// 协议枚举：OpenAI Embeddings
 pub const PROTOCOL_EMBEDDINGS: &str = "embeddings";
 /// 协议枚举：Rerank（Cohere / Jina / SiliconFlow /v1/rerank）
@@ -125,6 +157,25 @@ pub const PROTOCOL_RERANK: &str = "rerank";
 pub const PROTOCOL_DECISIONS: &str = "decisions";
 /// 协议枚举：TypeSafe System One（/v1/systemone）
 pub const PROTOCOL_SYSTEMONE: &str = "systemone";
+/// 协议枚举：OpenAI Speech（/v1/audio/speech，**标准透传**）
+///
+/// 网关对外的形状与上游完全一致：请求体原样转发，响应体原样回给客户端
+/// （音频字节 + 上游的 Content-Type）。上游本身就是 OpenAI 兼容的 TTS
+/// （OpenAI 官方、OneAPI/NewAPI、SiliconFlow 等）时选它。
+pub const PROTOCOL_TTS: &str = "tts";
+/// 协议枚举：Gemini 语音合成（/v1/audio/speech，**翻译**成 Google AI Studio 的
+/// `generateContent` + AUDIO）
+///
+/// 与 `PROTOCOL_TTS` 是两件事：这里由网关把 OpenAI 形状的请求翻译成
+/// Gemini 的 `generateContent`，再把返回的裸 PCM 包成 WAV。原生 Gemini
+/// TTS（`gemini-2.5-flash-preview-tts` 之类）选它。
+pub const PROTOCOL_GEMINI_TTS: &str = "gemini_tts";
+/// 协议枚举：OpenAI 语音转写（/v1/audio/transcriptions，multipart 标准透传）
+///
+/// 网关对外与上游均使用 OpenAI 标准的 `multipart/form-data`（`file` + `model` +
+/// 可选参数如 `language` / `prompt` / `response_format` / `temperature` 等）；
+/// 兼容 OpenAI Whisper、Groq、SiliconFlow、NewAPI 与本机 whisper 服务。
+pub const PROTOCOL_TRANSCRIPTION: &str = "transcription";
 
 /// 全部合法协议（校验用；顺序即错误文案与前端下拉的顺序）
 pub const PROTOCOLS: &[&str] = &[
@@ -133,11 +184,25 @@ pub const PROTOCOLS: &[&str] = &[
     PROTOCOL_ANTHROPIC,
     PROTOCOL_GEMINI,
     PROTOCOL_IMAGES,
+    PROTOCOL_IMAGES_EDITS,
     PROTOCOL_EMBEDDINGS,
     PROTOCOL_RERANK,
     PROTOCOL_DECISIONS,
     PROTOCOL_SYSTEMONE,
+    PROTOCOL_TTS,
+    PROTOCOL_GEMINI_TTS,
+    PROTOCOL_TRANSCRIPTION,
 ];
+
+/// 语音合成类的两个协议（都是「非对话」形态，走 /v1/audio/speech）。
+pub fn is_speech_protocol(protocol: &str) -> bool {
+    protocol == PROTOCOL_TTS || protocol == PROTOCOL_GEMINI_TTS
+}
+
+/// 语音转写协议（非对话形态，走 /v1/audio/transcriptions）。
+pub fn is_transcription_protocol(protocol: &str) -> bool {
+    protocol == PROTOCOL_TRANSCRIPTION
+}
 
 /// 展示名长度上限（字符数；1~64 是契约）
 const MAX_NAME_CHARS: usize = 64;
@@ -174,6 +239,10 @@ const FORBIDDEN_HEADER_NAMES: &[&str] = &[
 pub const EXTRA_BODY_MODE_DEFAULT: &str = "default";
 /// 自定义请求体注入模式：强制覆盖（始终覆盖请求体顶层同名字段）
 pub const EXTRA_BODY_MODE_OVERRIDE: &str = "override";
+/// 图片编辑出站请求格式：传统 OpenAI multipart/form-data 表单上传（默认）
+pub const IMAGES_EDIT_STYLE_MULTIPART: &str = "multipart";
+/// 图片编辑出站请求格式：OpenAI 新版 / 商汤等纯 JSON（images[].image_url）
+pub const IMAGES_EDIT_STYLE_JSON: &str = "json";
 /// 自定义请求体顶层字段条数 / 键长 / 序列化体量 / 嵌套深度上限
 const MAX_EXTRA_BODY_ENTRIES: usize = 32;
 const MAX_EXTRA_BODY_KEY_CHARS: usize = 64;
@@ -276,6 +345,11 @@ pub const BALANCE_SCHEMES: &[&str] = &[
 /// 拉取上游模型清单的总超时（毫秒）。清单接口是一次性的管理动作，
 /// 不参与对话转发的长连接口径（egress 的 read_timeout 是给 SSE 的）。
 const FETCH_MODELS_TIMEOUT_MS: u64 = 15_000;
+const MODEL_UPSTREAM_RESPONSE_MARKER: &str = "\n\n[AGENT2API_MODEL_UPSTREAM_RESPONSE_V1]:";
+/// 失败诊断预览上限及非 2xx 错误响应读取上限（16 KiB），避免错误网页撑爆界面或内存。
+const MAX_MODEL_UPSTREAM_RESPONSE_BYTES: usize = 16 * 1024;
+/// 2xx 模型列表响应读取上限（8 MiB）：与失败诊断预览解耦，避免大型模型清单在 JSON 解析前被截断。
+const MAX_MODEL_LIST_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
 /// 读全量条目（容错：非数组 / 坏条目一律丢弃）。
 ///
@@ -371,6 +445,7 @@ fn item_of(object: &Map<String, Value>) -> Value {
         "headers": headers_of(object.get("headers")),
         "extraBody": extra_body_of(object.get("extraBody")),
         "extraBodyMode": extra_body_mode_of(object.get("extraBodyMode")),
+        "imagesEditStyle": images_edit_style_of_record(object),
         "anthropicToolType": tool_type_of(object.get("anthropicToolType")),
         "clientEmulation": client_emulation,
         "stripAssistantReasoning": object.get("stripAssistantReasoning").and_then(Value::as_bool).unwrap_or(false),
@@ -467,8 +542,8 @@ pub fn resolve_balance_scheme<'a>(scheme: &'a str, base_url: &str) -> &'a str {
 /// （`/v1` 有没有、coding 套餐与通用端点两条路），拿整串比会漏掉一半。
 /// 自建上游（sub2api / NewAPI）刻意不在表内 —— 域名无从判断，猜错会把
 /// 别的上游的余额接口当成它的打。
-fn infer_balance_scheme(base_url: &str) -> Option<&'static str> {
-    let host = base_url
+fn url_host_lower(base_url: &str) -> String {
+    base_url
         .split("://")
         .nth(1)
         .unwrap_or("")
@@ -481,7 +556,11 @@ fn infer_balance_scheme(base_url: &str) -> Option<&'static str> {
         .split(':')
         .next()
         .unwrap_or("")
-        .to_ascii_lowercase();
+        .to_ascii_lowercase()
+}
+
+fn infer_balance_scheme(base_url: &str) -> Option<&'static str> {
+    let host = url_host_lower(base_url);
     if host.is_empty() {
         return None;
     }
@@ -515,6 +594,45 @@ fn infer_balance_scheme(base_url: &str) -> Option<&'static str> {
         return Some(BALANCE_SCHEME_SENSENOVA);
     }
     None
+}
+
+fn is_sensenova_image_json_provider(preset_key: &str, base_url: &str) -> bool {
+    preset_key.trim().eq_ignore_ascii_case("sensenova")
+        || url_host_lower(base_url) == "token.sensenova.cn"
+}
+
+fn default_images_edit_style_for(preset_key: &str, base_url: &str) -> &'static str {
+    if is_sensenova_image_json_provider(preset_key, base_url) {
+        IMAGES_EDIT_STYLE_JSON
+    } else {
+        IMAGES_EDIT_STYLE_MULTIPART
+    }
+}
+
+fn normalize_images_edit_style_str(text: &str) -> Option<&'static str> {
+    let trimmed = text.trim();
+    if trimmed.eq_ignore_ascii_case(IMAGES_EDIT_STYLE_JSON) {
+        Some(IMAGES_EDIT_STYLE_JSON)
+    } else if trimmed.eq_ignore_ascii_case(IMAGES_EDIT_STYLE_MULTIPART) {
+        Some(IMAGES_EDIT_STYLE_MULTIPART)
+    } else {
+        None
+    }
+}
+
+fn images_edit_style_of_record(object: &Map<String, Value>) -> String {
+    if let Some(raw) = object.get("imagesEditStyle").filter(|value| !value.is_null()) {
+        if let Some(style) = raw.as_str().and_then(normalize_images_edit_style_str) {
+            return style.to_string();
+        }
+        return IMAGES_EDIT_STYLE_MULTIPART.to_string();
+    }
+    let preset_key = presets::key_of_record(object);
+    let base_url = object
+        .get("baseUrl")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    default_images_edit_style_for(&preset_key, base_url).to_string()
 }
 
 /// 某自定义提供商的余额查询方案（`None` = 这一家没接余额查询）。
@@ -731,6 +849,15 @@ fn model_entries_of(value: Option<&Value>) -> Vec<Value> {
         {
             if let Some(map) = entry.as_object_mut() {
                 map.insert("protocol".to_string(), Value::String(protocol.to_string()));
+            }
+        }
+        if let Some(edit_style) = object
+            .get("imagesEditStyle")
+            .and_then(Value::as_str)
+            .and_then(normalize_images_edit_style_str)
+        {
+            if let Some(map) = entry.as_object_mut() {
+                map.insert("imagesEditStyle".to_string(), Value::String(edit_style.to_string()));
             }
         }
         // 能力位覆盖（可选的稀疏表，键名与归一规则见 `core::capability`：
@@ -1004,6 +1131,49 @@ pub fn effective_protocol_of_provider(provider: &Value, requested_model: Option<
     default_protocol.to_string()
 }
 
+/// 解析某个自定义提供商在指定请求模型下的**实际生效图片编辑格式**（`"multipart"` 或 `"json"`）：
+/// 优先级：单模型显式配置的 `imagesEditStyle` > 提供商 `imagesEditStyle`（或商汤默认推导）。
+pub fn effective_images_edit_style_of_provider(
+    provider: &Value,
+    requested_model: Option<&str>,
+) -> &'static str {
+    if let Some(requested) = requested_model.map(str::trim).filter(|text| !text.is_empty()) {
+        let target = bindings::resolve(provider, requested)
+            .map(|(wire, _)| wire)
+            .unwrap_or_else(|| requested.to_string());
+        if let Some(models) = provider.get("models").and_then(Value::as_array) {
+            if let Some(entry) = models
+                .iter()
+                .find(|item| model_id(item).eq_ignore_ascii_case(&target))
+            {
+                if let Some(explicit) = entry
+                    .get("imagesEditStyle")
+                    .and_then(Value::as_str)
+                    .and_then(normalize_images_edit_style_str)
+                {
+                    return explicit;
+                }
+            }
+        }
+    }
+    if let Some(style) = provider
+        .get("imagesEditStyle")
+        .and_then(Value::as_str)
+        .and_then(normalize_images_edit_style_str)
+    {
+        return style;
+    }
+    let preset_key = provider
+        .get("presetKey")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let base_url = provider
+        .get("baseUrl")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    default_images_edit_style_for(preset_key, base_url)
+}
+
 /// 按提供商 ID 与请求模型解析实际生效协议；提供商不存在返回 None。
 pub fn effective_protocol_for(id: &str, requested_model: Option<&str>) -> Option<String> {
     let id = id.trim();
@@ -1043,6 +1213,22 @@ pub fn create(payload: &Value) -> Result<Value, String> {
             resolve_balance_scheme(&scheme, &base_url).to_string()
         }
     };
+    let initial_models = match object.get("models") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(raw)) => {
+            let entries = validate_model_entries(raw)?;
+            let groups = config::routing_profiles();
+            if entries
+                .iter()
+                .filter_map(|item| item.get("id").and_then(Value::as_str))
+                .any(|model| groups.group_for_id(model).is_some())
+            {
+                return Err("模型的对外 ID 已被自定义路由组占用".to_string());
+            }
+            entries
+        }
+        Some(_) => return Err("models 必须是数组".to_string()),
+    };
     let mut item = json!({
         "id": id,
         "name": name,
@@ -1050,13 +1236,14 @@ pub fn create(payload: &Value) -> Result<Value, String> {
         "baseUrl": base_url,
         "enabled": true,
         "createdAt": logging::now_ms(),
-        "models": [],
+        "models": initial_models,
         "mappings": [],
         // per-provider 特判字段（预置目录带来的上游修正），见 validate_* 的说明
         "urlSuffix": validate_url_suffix(object.get("urlSuffix"))?,
         "headers": validate_headers(object.get("headers"))?,
         "extraBody": validate_extra_body(object.get("extraBody"))?,
         "extraBodyMode": validate_extra_body_mode(object.get("extraBodyMode"))?,
+        "imagesEditStyle": validate_images_edit_style(object.get("imagesEditStyle"), Some((&preset_key, &base_url)))?,
         "anthropicToolType": validate_tool_type(object.get("anthropicToolType"))?,
         "clientEmulation": validate_client_emulation(object.get("clientEmulation"))?,
         "stripAssistantReasoning": validate_strip_assistant_reasoning(object.get("stripAssistantReasoning"))?,
@@ -1137,6 +1324,12 @@ pub fn update(id: &str, payload: &Value) -> Result<Value, String> {
         merged.insert(
             "extraBodyMode".to_string(),
             Value::String(validate_extra_body_mode(Some(value))?),
+        );
+    }
+    if let Some(value) = object.get("imagesEditStyle") {
+        merged.insert(
+            "imagesEditStyle".to_string(),
+            Value::String(validate_images_edit_style(Some(value), None)?),
         );
     }
     if let Some(value) = object.get("anthropicToolType") {
@@ -1282,7 +1475,7 @@ pub fn set_models(id: &str, models: Value, mappings: Value) -> Result<Value, Gat
         let groups = config::routing_profiles();
         if models.iter().filter_map(|item| item.get("id").and_then(Value::as_str))
             .chain(mappings.iter().filter_map(|item| item.get("alias").and_then(Value::as_str)))
-            .any(|model| groups.group_for_model(model).is_some()) {
+            .any(|model| groups.group_for_id(model).is_some()) {
             return Err(GatewayError::with_status(409, "模型或映射的对外 ID 已被自定义路由组占用"));
         }
         bindings::validate_change(&previous, &models, &mappings)?;
@@ -1337,9 +1530,21 @@ pub fn carriers_of_model(name: &str) -> Vec<String> {
 /// `model_rules::reasoning_is_off`）。名字与等级**同源同次解析** —— 拆成两次
 /// 调用就会出现「A 条映射改了名、B 条映射的等级被注入」的串味。
 pub fn wire_model_for(provider_id: &str, requested_name: &str) -> (String, Option<String>) {
-    let requested = requested_name.trim();
+    let stripped = crate::server::core::providers::catalog::split_provider_prefixed_model(requested_name)
+        .filter(|(target_provider, _)| target_provider.eq_ignore_ascii_case(provider_id))
+        .map(|(_, inner)| inner);
+    let requested = stripped.as_deref().unwrap_or(requested_name).trim();
     get(provider_id).and_then(|provider| bindings::resolve(&provider, requested))
         .unwrap_or_else(|| (requested.to_string(), None))
+}
+
+/// 路由分组已选定上游目标模型时的直接解析（不经别名重定向）：
+/// 保留模型清单中的精确大小写，并继承该默认模型在模型管理中绑定的思考等级。
+pub fn direct_wire_model_for(provider_id: &str, target_model: &str) -> (String, Option<String>) {
+    let target = target_model.trim();
+    get(provider_id)
+        .and_then(|provider| bindings::resolve_direct(&provider, target))
+        .unwrap_or_else(|| (target.to_string(), None))
 }
 
 /// **服务端代理拉取**上游的模型清单（`POST /api/custom-providers/fetch-models`）。
@@ -1391,14 +1596,6 @@ pub async fn fetch_upstream_models(
     if base_url.is_empty() {
         return Err("该提供商没有配置 baseUrl，无法拉取模型清单".to_string());
     }
-    let base = base_url.trim_end_matches('/');
-    let url = if protocol == PROTOCOL_GEMINI {
-        crate::server::core::protocol::gemini::models_list_url(&base_url)
-    } else if protocol == PROTOCOL_ANTHROPIC && !base.ends_with("/v1") {
-        format!("{base}/v1/models")
-    } else {
-        format!("{base}/models")
-    };
     let credential = store
         .first_custom_credential(provider_id)
         .ok_or_else(|| {
@@ -1408,14 +1605,141 @@ pub async fn fetch_upstream_models(
     if let Some(message) = &credential.proxy_error {
         return Err(message.clone());
     }
-    let client = egress::client_for(credential.proxy.as_ref());
+    let extra_headers = provider
+        .get("headers")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let ua = crate::server::core::user_agent::override_value(provider_id, &credential.user_agent);
+    fetch_upstream_models_with_params(
+        &protocol,
+        &base_url,
+        credential.api_key.trim(),
+        &extra_headers,
+        ua,
+        credential.proxy.as_ref(),
+        !credential.proxy_direct,
+    )
+    .await
+}
+
+/// 草稿态拉取上游模型清单（新增自定义提供商时，尚未创建 providerId 即可预览并勾选模型）。
+pub async fn fetch_upstream_models_draft(payload: &Value) -> Result<Vec<String>, String> {
+    let object = payload
+        .as_object()
+        .ok_or_else(|| "请求体必须是 JSON 对象".to_string())?;
+    let protocol = normalize_protocol(object.get("protocol"))?;
+    let base_url = normalize_base_url(
+        object
+            .get("baseUrl")
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+    )?;
+    let no_auth = object
+        .get("noAuth")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let api_key = if no_auth {
+        ""
+    } else {
+        object
+            .get("apiKey")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+    };
+    if !no_auth && api_key.is_empty() {
+        return Err("请先填写 API Key，或勾选「该上游无需鉴权」后再获取模型".to_string());
+    }
+    let extra_headers = validate_headers(object.get("headers"))?;
+    let raw_proxy = object.get("proxy");
+    let proxy_direct = crate::server::core::proxies::is_direct_config(raw_proxy);
+    let (proxy, proxy_error) = match crate::server::core::proxies::resolve_account_proxy(raw_proxy) {
+        Some(crate::server::core::proxies::ProxyResolution::Resolved(proxy))
+            if !proxy.host.trim().is_empty() && proxy.port.is_some_and(|port| port > 0) =>
+        {
+            (Some(proxy), None)
+        }
+        Some(_) => (
+            None,
+            Some("所选代理不可用，请检查网络代理配置后重试".to_string()),
+        ),
+        None => (None, None),
+    };
+    if let Some(message) = proxy_error {
+        return Err(message);
+    }
+    let raw_ua = object
+        .get("userAgent")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let ua = if crate::server::core::user_agent::custom_overridable(&Value::Object(object.clone())) {
+        raw_ua
+    } else {
+        ""
+    };
+    fetch_upstream_models_with_params(
+        &protocol,
+        &base_url,
+        api_key,
+        &extra_headers,
+        ua,
+        proxy.as_ref(),
+        !proxy_direct,
+    )
+    .await
+}
+
+async fn fetch_upstream_models_with_params(
+    protocol: &str,
+    base_url: &str,
+    api_key: &str,
+    extra_headers: &Map<String, Value>,
+    user_agent_override: &str,
+    proxy: Option<&crate::server::core::proxies::ResolvedProxy>,
+    system_proxy_when_unset: bool,
+) -> Result<Vec<String>, String> {
+    fetch_upstream_models_with_limits(
+        protocol,
+        base_url,
+        api_key,
+        extra_headers,
+        user_agent_override,
+        proxy,
+        system_proxy_when_unset,
+        MAX_MODEL_LIST_RESPONSE_BYTES,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_upstream_models_with_limits(
+    protocol: &str,
+    base_url: &str,
+    api_key: &str,
+    extra_headers: &Map<String, Value>,
+    user_agent_override: &str,
+    proxy: Option<&crate::server::core::proxies::ResolvedProxy>,
+    system_proxy_when_unset: bool,
+    max_list_bytes: usize,
+) -> Result<Vec<String>, String> {
+    let base = base_url.trim_end_matches('/');
+    let url = if protocol == PROTOCOL_GEMINI {
+        crate::server::core::protocol::gemini::models_list_url(base_url)
+    } else if protocol == PROTOCOL_ANTHROPIC && !base.ends_with("/v1") {
+        format!("{base}/v1/models")
+    } else {
+        format!("{base}/models")
+    };
+    let client = egress::client_for_policy(proxy, system_proxy_when_unset);
     let mut builder = client
         .get(&url)
         .timeout(Duration::from_millis(FETCH_MODELS_TIMEOUT_MS));
     // 凭证为空（无需鉴权的账号）时**一个鉴权头都不发**：空 Bearer 对严格的上游
     // 等同凭证错误，与「这家不要凭证」的语义正好相反（见函数头的说明）。
     // 顺序与转发路径保持一致：默认鉴权头 → 提供商静态自定义头（同名覆盖）→ 账号 UA 覆盖。
-    let api_key = credential.api_key.trim();
+    let api_key = api_key.trim();
     let mut headers: Vec<(String, String)> = Vec::new();
     if !api_key.is_empty() {
         if protocol == PROTOCOL_GEMINI {
@@ -1427,26 +1751,21 @@ pub async fn fetch_upstream_models(
             headers.push(("Authorization".to_string(), format!("Bearer {api_key}")));
         }
     }
-    if let Some(extra_headers) = provider.get("headers").and_then(Value::as_object) {
-        for (key, value) in extra_headers {
-            let Some(text) = value.as_str() else { continue };
-            match headers
-                .iter_mut()
-                .find(|(name, _)| name.eq_ignore_ascii_case(key))
-            {
-                Some(slot) => slot.1 = text.to_string(),
-                None => headers.push((key.clone(), text.to_string())),
-            }
+    for (key, value) in extra_headers {
+        let Some(text) = value.as_str() else { continue };
+        match headers
+            .iter_mut()
+            .find(|(name, _)| name.eq_ignore_ascii_case(key))
+        {
+            Some(slot) => slot.1 = text.to_string(),
+            None => headers.push((key.clone(), text.to_string())),
         }
     }
-    crate::server::core::user_agent::apply(
-        &mut headers,
-        crate::server::core::user_agent::override_value(provider_id, &credential.user_agent),
-    );
+    crate::server::core::user_agent::apply(&mut headers, user_agent_override);
     for (key, value) in headers {
         builder = builder.header(key, value);
     }
-    let response = builder.send().await.map_err(|error| {
+    let mut response = builder.send().await.map_err(|error| {
         format!(
             "上游请求失败（请求地址：{url}）: {}",
             egress::describe_error_detail(&error)
@@ -1459,9 +1778,16 @@ pub async fn fetch_upstream_models(
         .and_then(|value| value.to_str().ok())
         .unwrap_or("")
         .to_string();
-    let text = response.text().await.unwrap_or_default();
+    let is_ok = response_ok(status);
+    let read_cap = if is_ok {
+        max_list_bytes
+    } else {
+        MAX_MODEL_UPSTREAM_RESPONSE_BYTES
+    };
+    let (text, body_truncated, response_complete) =
+        read_bounded_model_response(&mut response, read_cap).await;
     let is_html = crate::server::core::auth_http::looks_like_html(&content_type, &text);
-    if !response_ok(status) {
+    if !is_ok {
         let excerpt = if is_html {
             String::new()
         } else {
@@ -1487,17 +1813,56 @@ pub async fn fetch_upstream_models(
             ),
             _ => format!("上游返回 HTTP {status}（请求地址：{url}）{excerpt}"),
         };
-        return Err(message);
+        return Err(with_model_upstream_response(&message, &text, status, &content_type, api_key, extra_headers, body_truncated, response_complete));
     }
-    let payload: Value = serde_json::from_str(&text).map_err(|error| {
-        if is_html {
+    if !response_complete {
+        let message = format!("读取上游响应中断（请求地址：{url}）");
+        return Err(with_model_upstream_response(
+            &message,
+            &text,
+            status,
+            &content_type,
+            api_key,
+            extra_headers,
+            body_truncated,
+            response_complete,
+        ));
+    }
+    if body_truncated {
+        let message = if is_html {
             format!(
                 "上游返回了 HTML 网页而非模型列表 JSON（请求地址：{url}）：Base URL 可能缺少或多余 /v1，或请求落到了前端页面"
             )
         } else {
-            format!("上游响应不是合法 JSON（请求地址：{url}）: {error}")
+            format!(
+                "上游模型列表响应过大（超过 {} 上限，请求地址：{url}）",
+                format_model_list_limit(max_list_bytes)
+            )
+        };
+        return Err(with_model_upstream_response(
+            &message,
+            &text,
+            status,
+            &content_type,
+            api_key,
+            extra_headers,
+            body_truncated,
+            response_complete,
+        ));
+    }
+    let payload: Value = match serde_json::from_str(&text) {
+        Ok(payload) => payload,
+        Err(error) => {
+            let message = if is_html {
+                format!(
+                    "上游返回了 HTML 网页而非模型列表 JSON（请求地址：{url}）：Base URL 可能缺少或多余 /v1，或请求落到了前端页面"
+                )
+            } else {
+                format!("上游响应不是合法 JSON（请求地址：{url}）: {error}")
+            };
+            return Err(with_model_upstream_response(&message, &text, status, &content_type, api_key, extra_headers, body_truncated, response_complete));
         }
-    })?;
+    };
     let ids = if protocol == PROTOCOL_GEMINI {
         crate::server::core::protocol::gemini::parse_upstream_models(&payload)
     } else {
@@ -1519,6 +1884,104 @@ pub async fn fetch_upstream_models(
             .unwrap_or_default()
     };
     Ok(ids)
+}
+
+fn format_model_list_limit(max_bytes: usize) -> String {
+    const MIB: usize = 1024 * 1024;
+    if max_bytes >= MIB && max_bytes % MIB == 0 {
+        format!("{} MB", max_bytes / MIB)
+    } else {
+        format!("{max_bytes} 字节")
+    }
+}
+
+/// Read upstream response bytes up to `max_bytes`.
+/// For 2xx model lists we use a multi-MB cap so valid catalogs can be parsed before
+/// any failure diagnostic is trimmed down to `MAX_MODEL_UPSTREAM_RESPONSE_BYTES`.
+async fn read_bounded_model_response(
+    response: &mut reqwest::Response,
+    max_bytes: usize,
+) -> (String, bool, bool) {
+    let read_limit = max_bytes.saturating_add(1);
+    let mut bytes = Vec::with_capacity(max_bytes.min(64 * 1024));
+    let mut truncated = false;
+    let mut complete = true;
+    while bytes.len() < read_limit {
+        let chunk = match response.chunk().await {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => break,
+            Err(_) => {
+                complete = false;
+                break;
+            }
+        };
+        let take = (read_limit - bytes.len()).min(chunk.len());
+        bytes.extend_from_slice(&chunk[..take]);
+        if bytes.len() > max_bytes {
+            truncated = true;
+            bytes.truncate(max_bytes);
+            break;
+        }
+    }
+    let text = match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(err) => {
+            let utf8_err = err.utf8_error();
+            let mut bytes = err.into_bytes();
+            if truncated && utf8_err.error_len().is_none() {
+                bytes.truncate(utf8_err.valid_up_to());
+                String::from_utf8(bytes).unwrap_or_default()
+            } else {
+                String::from_utf8_lossy(&bytes).into_owned()
+            }
+        }
+    };
+    (text, truncated, complete)
+}
+
+/// Preserve the actual failed response separately from the human-readable diagnosis.
+/// Cap untrusted provider data and redact credentials before it crosses the API boundary.
+fn with_model_upstream_response(
+    message: &str,
+    body: &str,
+    status: u16,
+    content_type: &str,
+    api_key: &str,
+    extra_headers: &Map<String, Value>,
+    response_truncated: bool,
+    response_complete: bool,
+) -> String {
+    let mut safe_message = message.to_string();
+    let mut safe_body = body.to_string();
+    for secret in std::iter::once(api_key).chain(extra_headers.iter().filter_map(|(name, value)| {
+        let sensitive_name = ["auth", "token", "key", "secret", "pass", "cookie", "credential"]
+            .iter()
+            .any(|part| name.to_ascii_lowercase().contains(part));
+        sensitive_name.then(|| value.as_str()).flatten()
+    })) {
+        let secret = secret.trim();
+        if !secret.is_empty() {
+            safe_message = safe_message.replace(secret, "[已脱敏]");
+            safe_body = safe_body.replace(secret, "[已脱敏]");
+        }
+    }
+    let truncated = response_truncated || safe_body.len() > MAX_MODEL_UPSTREAM_RESPONSE_BYTES;
+    if safe_body.len() > MAX_MODEL_UPSTREAM_RESPONSE_BYTES {
+        let mut boundary = MAX_MODEL_UPSTREAM_RESPONSE_BYTES;
+        while boundary > 0 && !safe_body.is_char_boundary(boundary) {
+            boundary -= 1;
+        }
+        safe_body.truncate(boundary);
+    }
+    let evidence = json!({
+        "status": status,
+        "contentType": content_type,
+        "body": safe_body,
+        "bodyBytes": body.len(),
+        "truncated": truncated,
+        "complete": response_complete,
+    });
+    format!("{safe_message}{MODEL_UPSTREAM_RESPONSE_MARKER}{evidence}")
 }
 
 /// 上游清单接口是否成功（2xx 即可：个别网关会回 200 以外的成功码）
@@ -1552,6 +2015,7 @@ fn validate_model_entries(raw: &[Value]) -> Result<Vec<Value>, String> {
             Some(Value::String(text)) if text.trim().is_empty() => None,
             Some(value) => Some(normalize_protocol(Some(value))?),
         };
+        let model_edit_style = validate_optional_images_edit_style(object.get("imagesEditStyle"))?;
         // 能力位覆盖（可选；校验见 validate_capabilities）—— 它是整表替换里
         // **必须原样带回**的字段：前端草稿漏了它，用户填过的能力就会被一次
         // 「切开关」的提交顺手清掉。
@@ -1578,6 +2042,11 @@ fn validate_model_entries(raw: &[Value]) -> Result<Vec<Value>, String> {
         if let Some(protocol) = model_protocol {
             if let Some(map) = entry.as_object_mut() {
                 map.insert("protocol".to_string(), Value::String(protocol));
+            }
+        }
+        if let Some(edit_style) = model_edit_style {
+            if let Some(map) = entry.as_object_mut() {
+                map.insert("imagesEditStyle".to_string(), Value::String(edit_style));
             }
         }
         if let Some(capabilities) = capabilities {
@@ -2022,6 +2491,50 @@ fn validate_tool_type(value: Option<&Value>) -> Result<String, String> {
     Err("anthropicToolType 只支持 \"custom\"（留空表示不补 type）".to_string())
 }
 
+fn validate_images_edit_style(
+    value: Option<&Value>,
+    create_context: Option<(&str, &str)>,
+) -> Result<String, String> {
+    let default_style = create_context
+        .map(|(preset_key, base_url)| default_images_edit_style_for(preset_key, base_url))
+        .unwrap_or(IMAGES_EDIT_STYLE_MULTIPART);
+    let Some(value) = value else {
+        return Ok(default_style.to_string());
+    };
+    if value.is_null() {
+        return Ok(default_style.to_string());
+    }
+    let text = value
+        .as_str()
+        .ok_or_else(|| "imagesEditStyle 必须是字符串（\"multipart\" 或 \"json\"）".to_string())?
+        .trim();
+    if text.is_empty() {
+        return Ok(IMAGES_EDIT_STYLE_MULTIPART.to_string());
+    }
+    normalize_images_edit_style_str(text)
+        .map(str::to_string)
+        .ok_or_else(|| "imagesEditStyle 只支持 \"multipart\"（表单上传）或 \"json\"（纯 JSON）".to_string())
+}
+
+fn validate_optional_images_edit_style(value: Option<&Value>) -> Result<Option<String>, String> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let text = value
+        .as_str()
+        .ok_or_else(|| "模型的 imagesEditStyle 必须是字符串或 null".to_string())?
+        .trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    normalize_images_edit_style_str(text)
+        .map(|style| Some(style.to_string()))
+        .ok_or_else(|| "模型的 imagesEditStyle 只支持 \"multipart\" 或 \"json\"".to_string())
+}
+
 fn validate_strip_assistant_reasoning(value: Option<&Value>) -> Result<bool, String> {
     value.map(|value| value.as_bool().ok_or_else(|| "stripAssistantReasoning 必须是布尔值".to_string())).unwrap_or(Ok(false))
 }
@@ -2064,6 +2577,255 @@ fn validate_balance_scheme(value: Option<&Value>) -> Result<String, String> {
         "balanceScheme 只支持 {}（留空表示不查询余额）",
         BALANCE_SCHEMES.join(" / ")
     ))
+}
+
+#[cfg(test)]
+mod model_response_error_tests {
+    use super::*;
+
+    fn evidence(message: String) -> (String, Value) {
+        let (summary, encoded) = message.split_once(MODEL_UPSTREAM_RESPONSE_MARKER).unwrap();
+        (summary.to_owned(), serde_json::from_str(encoded).unwrap())
+    }
+
+    #[test]
+    fn keeps_response_separate_and_redacts_credentials() {
+        let headers = Map::from_iter([("x-api-key".to_string(), json!("header_secret_123"))]);
+        let body = "{\"message\":\"key_test_123 header_secret_123\"}";
+        let (summary, value) = evidence(with_model_upstream_response(
+            "upstream request failed; key_test_123", body, 401, "application/json", "key_test_123", &headers, false, true,
+        ));
+        assert!(summary.starts_with("upstream request failed; "));
+        assert!(!summary.contains("key_test_123"));
+        assert!(summary.contains("[已脱敏]"));
+        assert_eq!(value["status"], 401);
+        assert_eq!(value["contentType"], "application/json");
+        assert_eq!(value["bodyBytes"], body.len());
+        assert!(!value["truncated"].as_bool().unwrap());
+        assert!(value["body"].as_str().unwrap().contains("[已脱敏]"));
+        assert!(!value["body"].as_str().unwrap().contains("key_test_123"));
+        assert!(!value["body"].as_str().unwrap().contains("header_secret_123"));
+    }
+
+    #[test]
+    fn caps_large_response_without_splitting_utf8() {
+        let body = "模型接口错误。".repeat(MAX_MODEL_UPSTREAM_RESPONSE_BYTES);
+        let (_, value) = evidence(with_model_upstream_response(
+            "upstream failed", &body, 502, "text/html", "", &Map::new(), false, true,
+        ));
+        let shown = value["body"].as_str().unwrap();
+        assert!(shown.len() <= MAX_MODEL_UPSTREAM_RESPONSE_BYTES);
+        assert!(body.starts_with(shown));
+        assert!(value["truncated"].as_bool().unwrap());
+        assert_eq!(value["bodyBytes"], body.len());
+    }
+
+    #[test]
+    fn keeps_exact_cap_without_dropping_last_byte() {
+        let exact = "a".repeat(MAX_MODEL_UPSTREAM_RESPONSE_BYTES);
+        let (_, exact_value) = evidence(with_model_upstream_response(
+            "upstream failed", &exact, 502, "application/json", "", &Map::new(), true, true,
+        ));
+        assert_eq!(exact_value["body"].as_str().unwrap().len(), MAX_MODEL_UPSTREAM_RESPONSE_BYTES);
+        assert!(exact_value["truncated"].as_bool().unwrap());
+
+        let over = "b".repeat(MAX_MODEL_UPSTREAM_RESPONSE_BYTES + 100);
+        let (_, over_value) = evidence(with_model_upstream_response(
+            "upstream failed", &over, 502, "application/json", "", &Map::new(), false, true,
+        ));
+        assert_eq!(over_value["body"].as_str().unwrap().len(), MAX_MODEL_UPSTREAM_RESPONSE_BYTES);
+        assert!(over_value["truncated"].as_bool().unwrap());
+        assert_eq!(over_value["bodyBytes"], over.len());
+    }
+
+    async fn spawn_mock_http_server(
+        head: String,
+        body: Vec<u8>,
+        declared_content_length: Option<usize>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut req_buf = Vec::with_capacity(1024);
+            let mut chunk = [0u8; 1024];
+            loop {
+                match stream.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        req_buf.extend_from_slice(&chunk[..n]);
+                        if req_buf.windows(4).any(|w| w == b"\r\n\r\n") || req_buf.len() >= 8192 {
+                            break;
+                        }
+                    }
+                }
+            }
+            let content_length = declared_content_length.unwrap_or(body.len());
+            let response_head = format!(
+                "{head}\r\nContent-Length: {content_length}\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(response_head.as_bytes()).await;
+            let _ = stream.write_all(&body).await;
+            let _ = stream.flush().await;
+            let _ = stream.shutdown().await;
+        });
+        (format!("http://{addr}/v1"), handle)
+    }
+
+    #[tokio::test]
+    async fn parses_large_2xx_model_catalog_beyond_diagnostic_cap() {
+        let padding = "x".repeat(1200);
+        let data: Vec<Value> = (0..50)
+            .map(|i| json!({ "id": format!("model-{i:02}"), "description": padding }))
+            .collect();
+        let body = serde_json::to_vec(&json!({ "object": "list", "data": data })).unwrap();
+        assert!(body.len() > 60_000);
+        let (base_url, server) = spawn_mock_http_server(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json".to_string(),
+            body,
+            None,
+        )
+        .await;
+        let ids = fetch_upstream_models_with_params(
+            PROTOCOL_CHAT_COMPLETIONS,
+            &base_url,
+            "sk-test-large",
+            &Map::new(),
+            "",
+            None,
+            false,
+        )
+        .await
+        .expect("large 2xx model catalog should parse cleanly");
+        server.await.unwrap();
+        assert_eq!(ids.len(), 50);
+        assert_eq!(ids[0], "model-00");
+        assert_eq!(ids[49], "model-49");
+    }
+
+    #[tokio::test]
+    async fn caps_invalid_large_2xx_diagnostic_and_redacts_key() {
+        let secret = "sk-redact-me-2xx";
+        let body = format!("{{\"broken\":\"{secret}-{}\"", "z".repeat(32 * 1024));
+        let body_len = body.len();
+        let (base_url, server) = spawn_mock_http_server(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json".to_string(),
+            body.into_bytes(),
+            None,
+        )
+        .await;
+        let err = fetch_upstream_models_with_params(
+            PROTOCOL_CHAT_COMPLETIONS,
+            &base_url,
+            secret,
+            &Map::new(),
+            "",
+            None,
+            false,
+        )
+        .await
+        .unwrap_err();
+        server.await.unwrap();
+        let (summary, value) = evidence(err);
+        assert!(summary.contains("上游响应不是合法 JSON"));
+        assert_eq!(value["status"], 200);
+        assert_eq!(value["bodyBytes"], body_len);
+        assert_eq!(value["truncated"], true);
+        assert_eq!(value["complete"], true);
+        let shown = value["body"].as_str().unwrap();
+        assert!(shown.len() <= MAX_MODEL_UPSTREAM_RESPONSE_BYTES);
+        assert!(shown.contains("[已脱敏]"));
+        assert!(!shown.contains(secret));
+    }
+
+    #[tokio::test]
+    async fn caps_non_2xx_error_read_at_16kb() {
+        let body = "E".repeat(40 * 1024);
+        let (base_url, server) = spawn_mock_http_server(
+            "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain".to_string(),
+            body.into_bytes(),
+            None,
+        )
+        .await;
+        let err = fetch_upstream_models_with_params(
+            PROTOCOL_CHAT_COMPLETIONS,
+            &base_url,
+            "sk-test-502",
+            &Map::new(),
+            "",
+            None,
+            false,
+        )
+        .await
+        .unwrap_err();
+        server.await.unwrap();
+        let (_, value) = evidence(err);
+        assert_eq!(value["status"], 502);
+        assert_eq!(value["bodyBytes"], MAX_MODEL_UPSTREAM_RESPONSE_BYTES);
+        assert_eq!(value["body"].as_str().unwrap().len(), MAX_MODEL_UPSTREAM_RESPONSE_BYTES);
+        assert_eq!(value["truncated"], true);
+        assert_eq!(value["complete"], true);
+    }
+
+    #[tokio::test]
+    async fn rejects_2xx_response_exceeding_model_list_limit() {
+        let body = format!("{{\"data\":[{{\"id\":\"{}\"}}]}}", "m".repeat(32 * 1024));
+        let (base_url, server) = spawn_mock_http_server(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json".to_string(),
+            body.into_bytes(),
+            None,
+        )
+        .await;
+        let err = fetch_upstream_models_with_limits(
+            PROTOCOL_CHAT_COMPLETIONS,
+            &base_url,
+            "sk-test-limit",
+            &Map::new(),
+            "",
+            None,
+            false,
+            24 * 1024,
+        )
+        .await
+        .unwrap_err();
+        server.await.unwrap();
+        let (summary, value) = evidence(err);
+        assert!(summary.contains("上游模型列表响应过大"));
+        assert!(summary.contains("24576 字节"));
+        assert_eq!(value["status"], 200);
+        assert_eq!(value["bodyBytes"], 24 * 1024);
+        assert_eq!(value["body"].as_str().unwrap().len(), MAX_MODEL_UPSTREAM_RESPONSE_BYTES);
+        assert_eq!(value["truncated"], true);
+        assert_eq!(value["complete"], true);
+    }
+
+    #[tokio::test]
+    async fn reports_incomplete_2xx_response_on_connection_drop() {
+        let body = b"{\"data\":[{\"id\":\"partial".to_vec();
+        let (base_url, server) = spawn_mock_http_server(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json".to_string(),
+            body,
+            Some(40_000),
+        )
+        .await;
+        let err = fetch_upstream_models_with_params(
+            PROTOCOL_CHAT_COMPLETIONS,
+            &base_url,
+            "sk-test-drop",
+            &Map::new(),
+            "",
+            None,
+            false,
+        )
+        .await
+        .unwrap_err();
+        server.await.unwrap();
+        let (summary, value) = evidence(err);
+        assert!(summary.contains("读取上游响应中断"));
+        assert_eq!(value["status"], 200);
+        assert_eq!(value["complete"], false);
+    }
 }
 
 #[cfg(test)]
@@ -2221,5 +2983,43 @@ mod reasoning_compat_tests {
         let normalized = item_of(record.as_object().unwrap());
         assert_eq!(normalized["extraBody"], json!({"safety_identifier": "usr_9f81c2a0"}));
         assert_eq!(normalized["extraBodyMode"], json!("override"));
+    }
+
+    #[test]
+    fn images_edit_style_defaults_override_and_sensenova_inference() {
+        let generic = item_of(json!({ "id": "custom-1", "baseUrl": "https://relay.example.com/v1" }).as_object().unwrap());
+        assert_eq!(generic["imagesEditStyle"], json!("multipart"));
+        assert_eq!(effective_images_edit_style_of_provider(&generic, Some("img-1")), "multipart");
+
+        let sensenova_legacy = item_of(json!({
+            "id": "custom-2",
+            "presetKey": "sensenova",
+            "baseUrl": "https://token.sensenova.cn/v1",
+            "models": [
+                { "id": "sensenova-u1.6-lite", "enabled": true, "protocol": "images" },
+                { "id": "legacy-img", "enabled": true, "protocol": "images", "imagesEditStyle": "multipart" }
+            ]
+        }).as_object().unwrap());
+        assert_eq!(sensenova_legacy["imagesEditStyle"], json!("json"));
+        assert_eq!(effective_images_edit_style_of_provider(&sensenova_legacy, Some("sensenova-u1.6-lite")), "json");
+        assert_eq!(effective_images_edit_style_of_provider(&sensenova_legacy, Some("legacy-img")), "multipart");
+
+        let sensenova_explicit_multipart = item_of(json!({
+            "id": "custom-3",
+            "baseUrl": "https://token.sensenova.cn/v1",
+            "imagesEditStyle": "multipart",
+            "models": [
+                { "id": "sensenova-u1.6-lite", "enabled": true, "protocol": "images", "imagesEditStyle": "json" }
+            ]
+        }).as_object().unwrap());
+        assert_eq!(sensenova_explicit_multipart["imagesEditStyle"], json!("multipart"));
+        assert_eq!(effective_images_edit_style_of_provider(&sensenova_explicit_multipart, Some("sensenova-u1.6-lite")), "json");
+
+        assert_eq!(validate_images_edit_style(None, Some(("sensenova", "https://token.sensenova.cn/v1"))).unwrap(), "json");
+        assert_eq!(validate_images_edit_style(None, Some(("", "https://api.example.com/v1"))).unwrap(), "multipart");
+        assert!(validate_images_edit_style(Some(&json!("xml")), None).is_err());
+        assert!(validate_optional_images_edit_style(Some(&json!("xml"))).is_err());
+        assert_eq!(validate_optional_images_edit_style(Some(&json!(""))).unwrap(), None);
+        assert_eq!(validate_optional_images_edit_style(Some(&json!("JSON"))).unwrap(), Some("json".to_string()));
     }
 }

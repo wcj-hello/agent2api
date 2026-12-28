@@ -10,7 +10,7 @@ import { t } from '../i18n'
 import { shared } from './accounts-shared'
 import { previewCustomEndpointUrl } from './models-custom-source'
 import { CustomProviderPayloadFields } from './custom-provider-advanced-fields'
-import type { CustomHeaderRow, ExtraBodyMode } from '../../../ui-shared/custom-provider-payload'
+import type { CustomHeaderRow, ExtraBodyMode, ImagesEditStyle } from '../../../ui-shared/custom-provider-payload'
 
 export type ProviderSettings = {
   id: string
@@ -21,6 +21,7 @@ export type ProviderSettings = {
   headers?: Record<string, string>
   extraBody?: Record<string, unknown>
   extraBodyMode?: ExtraBodyMode | string
+  imagesEditStyle?: ImagesEditStyle | string
 }
 
 export function AccountSettingsIcon({ name, size = 16 }: { name: string; size?: number }) {
@@ -134,8 +135,8 @@ export function CustomCredentialFields({ hasApiKey, noAuth, value, onValue, onTo
 const MAX_PROVIDER_NAME_CHARS = 64
 
 export function ProviderSection({ provider, name, protocol, baseUrl, accountBaseUrl, count, emulation,
-  headers, extraBodyText, extraBodyMode,
-  onName, onProtocol, onBaseUrl, onEmulation, onHeaders, onExtraBodyText, onExtraBodyMode,
+  headers, extraBodyText, extraBodyMode, imagesEditStyle,
+  onName, onProtocol, onBaseUrl, onEmulation, onHeaders, onExtraBodyText, onExtraBodyMode, onImagesEditStyle,
   onRemove, onModels, onClearAccountBaseUrl, disabled }: {
   provider: ProviderSettings
   name: string
@@ -148,6 +149,7 @@ export function ProviderSection({ provider, name, protocol, baseUrl, accountBase
   headers: CustomHeaderRow[]
   extraBodyText: string
   extraBodyMode: ExtraBodyMode
+  imagesEditStyle: ImagesEditStyle
   onName: (next: string) => void
   onProtocol: (next: string) => void
   onBaseUrl: (next: string) => void
@@ -155,6 +157,7 @@ export function ProviderSection({ provider, name, protocol, baseUrl, accountBase
   onHeaders: (next: CustomHeaderRow[]) => void
   onExtraBodyText: (next: string) => void
   onExtraBodyMode: (next: ExtraBodyMode) => void
+  onImagesEditStyle: (next: ImagesEditStyle) => void
   onRemove: () => void
   onModels: () => void
   onClearAccountBaseUrl: () => void
@@ -163,6 +166,7 @@ export function ProviderSection({ provider, name, protocol, baseUrl, accountBase
   const hasAdvancedConfig = emulation === 'opencode'
     || headers.some(row => row.key.trim() || row.value.trim())
     || Boolean(extraBodyText.trim())
+    || imagesEditStyle === 'json'
   const [advanced, setAdvanced] = React.useState(hasAdvancedConfig)
   const protocols = shared().wbProviders?.PROTOCOL_OPTIONS || [
     { value: 'chat_completions', label: 'OpenAI - Chat Completions' },
@@ -170,10 +174,14 @@ export function ProviderSection({ provider, name, protocol, baseUrl, accountBase
     { value: 'anthropic', label: 'Anthropic - Messages' },
     { value: 'gemini', label: 'Google - Gemini' },
     { value: 'images', label: 'OpenAI - Images (/images/generations)' },
+    { value: 'images_edits', label: 'OpenAI - Images Edit (/images/edits, JSON)' },
     { value: 'embeddings', label: 'OpenAI - Embeddings' },
     { value: 'rerank', label: 'Rerank (/rerank)' },
     { value: 'decisions', label: 'OpenAI - Decisions (/decisions)' },
     { value: 'systemone', label: 'System One (/systemone)' },
+    { value: 'tts', label: 'OpenAI - Speech (/audio/speech)' },
+    { value: 'gemini_tts', label: 'Gemini - Speech (/audio/speech, 翻译)' },
+    { value: 'transcription', label: 'OpenAI - Transcription (/audio/transcriptions)' },
   ]
   const current = protocols.find(option => option.value === protocol)?.label || protocol
   const suffix = protocol === 'anthropic'
@@ -192,7 +200,15 @@ export function ProviderSection({ provider, name, protocol, baseUrl, accountBase
               ? '/decisions'
               : protocol === 'systemone'
                 ? '/systemone'
-                : '/chat/completions'
+                : protocol === 'images_edits'
+                  ? '/images/edits'
+                  : protocol === 'tts'
+                    ? '/audio/speech'
+                    : protocol === 'gemini_tts'
+                      ? '/v1beta/models/{model}:generateContent'
+                      : protocol === 'transcription'
+                        ? '/audio/transcriptions'
+                        : '/chat/completions'
   // 请求端点按**这个账号实际会用的地址**算：账号上的覆盖项优先于提供商的 Base URL。
   // 早先版本新建提供商时会把地址抄进首个账号，改提供商地址不生效就是它挡的
   // （issue #455）—— 预览必须如实反映这一点，否则界面显示的和实际发出的又是两个值。
@@ -263,6 +279,8 @@ export function ProviderSection({ provider, name, protocol, baseUrl, accountBase
           onExtraBodyTextChange={onExtraBodyText}
           extraBodyMode={extraBodyMode}
           onExtraBodyModeChange={onExtraBodyMode}
+          imagesEditStyle={imagesEditStyle}
+          onImagesEditStyleChange={onImagesEditStyle}
           disabled={disabled}
         />
         <div className='acct-dlg-advanced-divider' />

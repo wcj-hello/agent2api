@@ -1,11 +1,12 @@
 import type { PanelChanges, PanelRevisions } from '../../../ui-shared/panel-events'
 import { PANEL_EVENTS_PATH, subscribePanelEvents } from '../../../ui-shared/panel-events'
 import { requestDirect } from './assistant-api'
-import { bump, getStore } from './accounts-store'
+import { bump, getStore, requestDetailRecovery } from './accounts-store'
 import { refreshAccountIndex } from './accounts-index-refresh'
 import { setAccountEventsConnected } from './accounts-live-state'
 import { invalidateAccountDetails } from './accounts-list-api'
 import { syncBalancesSnapshot } from './accounts-usage'
+import { refreshUsageTaskPolling } from './accounts-usage-tasks'
 import { syncConnections } from './accounts-data'
 import { refreshProxyPool } from './proxy-pool-cache'
 import { shared, type AccountRecord } from './accounts-shared'
@@ -17,8 +18,22 @@ let generation = 0
 let balanceRevision = 0
 let lastRevisions: PanelRevisions | null = null
 let lastSyncDoneAt = 0
+let needsDetailRecovery = false
 let throttleTimer: ReturnType<typeof setTimeout> | undefined
-let pending: PanelChanges = { accounts: false, balances: false, usage: false, connections: false, proxies: false }
+const syncFields = ['accounts', 'balances', 'usage', 'connections', 'proxies'] as const
+const emptyPending = (): PanelChanges => ({
+  accounts: false,
+  balances: false,
+  usage: false,
+  connections: false,
+  proxies: false,
+  claimVerification: false,
+})
+let pending: PanelChanges = emptyPending()
+
+function wakeClaimVerification(): void {
+  ;(window as unknown as { wbZcodeClaimVerification?: { wake?: () => void } }).wbZcodeClaimVerification?.wake?.()
+}
 
 /** 后台高频转发时给 SSE 驱动的列表同步做合并节流，避免在低带宽远端连接上形成刷新风暴。 */
 const IDLE_SYNC_GAP_MS = 4_000
@@ -61,7 +76,7 @@ function scheduleDrain(): void {
   const run = generation
   syncing = true
   const changes = pending
-  pending = { accounts: false, balances: false, usage: false, connections: false, proxies: false }
+  pending = emptyPending()
   void sync(changes).finally(() => {
     if (run === generation) lastSyncDoneAt = Date.now()
     syncing = false
@@ -70,7 +85,8 @@ function scheduleDrain(): void {
 }
 
 function enqueue(changes: PanelChanges): void {
-  for (const key of Object.keys(pending) as Array<keyof PanelChanges>) pending[key] ||= changes[key]
+  if (changes.claimVerification) wakeClaimVerification()
+  for (const key of syncFields) pending[key] ||= changes[key]
   scheduleDrain()
 }
 
@@ -85,18 +101,45 @@ export function startAccountEvents(): void {
       stop?.()
       stop = undefined
       setAccountEventsConnected(false)
+      refreshUsageTaskPolling(false)
       return
     }
-    if (stop) return
+    if (stop) {
+      refreshUsageTaskPolling(false)
+      return
+    }
+    refreshUsageTaskPolling(true)
     stop = subscribePanelEvents({
       open: signal => requestDirect(PANEL_EVENTS_PATH, { method: 'GET', signal }),
       changed: enqueue,
-      fallback: () => sync({ accounts: true, balances: true, usage: true, connections: true, proxies: true }),
-      connection: status => { setAccountEventsConnected(status === 'connected') },
+      fallback: async () => {
+        await sync({
+          accounts: true,
+          balances: true,
+          usage: true,
+          connections: true,
+          proxies: true,
+          claimVerification: false,
+        })
+        if (needsDetailRecovery && !getStore().listError) {
+          needsDetailRecovery = false
+          requestDetailRecovery()
+        }
+      },
+      connection: status => {
+        setAccountEventsConnected(status === 'connected')
+        if (status === 'disconnected') {
+          needsDetailRecovery = true
+        } else if (status === 'connected' && needsDetailRecovery) {
+          needsDetailRecovery = false
+          requestDetailRecovery()
+        }
+      },
       baseline: lastRevisions,
       onRevisions: next => { lastRevisions = next },
       onInitialReady: next => {
         if (next.connections > 0) void syncConnections()
+        if (next.claimVerificationActive) wakeClaimVerification()
       },
     })
   }

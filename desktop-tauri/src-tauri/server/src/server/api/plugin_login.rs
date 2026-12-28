@@ -1,12 +1,22 @@
-use axum::{body::Bytes, extract::{OriginalUri, Query, State}, http::HeaderMap, response::Response};
+use axum::{body::Bytes, extract::{OriginalUri, Path, Query, State}, http::{Extensions, HeaderMap}, response::Response};
 use serde_json::{json, Value};
 use crate::server::{errors::management_error, http::{ok_json, parse_body}, ServerState};
 
-pub async fn callback(State(state): State<ServerState>, OriginalUri(uri): OriginalUri,
-    headers: HeaderMap, Query(query): Query<std::collections::HashMap<String, String>>) -> Response {
+async fn dispatch_callback(
+    state: ServerState,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+    extensions: Extensions,
+    flow: &str,
+) -> Response {
     use crate::server::core::login::callback_page;
 
-    let flow = query.get("state").map(String::as_str).unwrap_or("");
+    if flow.is_empty()
+        || flow.len() > 256
+        || !flow.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    {
+        return callback_page::expired_response(None);
+    }
     let Some(task) = state.login().tasks().get(flow) else {
         return callback_page::expired_response(None);
     };
@@ -14,12 +24,25 @@ pub async fn callback(State(state): State<ServerState>, OriginalUri(uri): Origin
     if !crate::server::core::plugin_host::wasm::has_capability(&provider, "login.callback.v1") {
         return callback_page::error_response(403, Some(&provider), "此流程未声明本机回调能力");
     }
-    let callback = match super::session::original_callback_url(&uri, &headers) {
+    let peer = crate::server::trusted_proxies::peer_from_extensions(&extensions);
+    let native_tls = crate::server::trusted_proxies::native_tls_from_extensions(&extensions);
+    let callback = match super::session::original_callback_url(&uri, &headers, peer, native_tls) {
         Ok(url) => url,
         Err(error) => return callback_page::error_response(error.status_code, Some(&provider), &error.message),
     };
     let result = state.login().submit_login_callback(flow, &callback).await;
     callback_page::submission_response(result, Some(&provider))
+}
+
+pub async fn callback(State(state): State<ServerState>, OriginalUri(uri): OriginalUri,
+    headers: HeaderMap, extensions: Extensions, Query(query): Query<std::collections::HashMap<String, String>>) -> Response {
+    let flow = query.get("state").map(String::as_str).unwrap_or("");
+    dispatch_callback(state, uri, headers, extensions, flow).await
+}
+
+pub async fn callback_with_flow(State(state): State<ServerState>, Path(flow): Path<String>,
+    OriginalUri(uri): OriginalUri, headers: HeaderMap, extensions: Extensions) -> Response {
+    dispatch_callback(state, uri, headers, extensions, &flow).await
 }
 
 pub async fn get(State(state): State<ServerState>, Query(query): Query<std::collections::HashMap<String, String>>) -> Response {

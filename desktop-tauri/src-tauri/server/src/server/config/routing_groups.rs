@@ -8,6 +8,36 @@ use super::{RoutingProfile, RoutingSettings};
 
 pub const MAX_GROUPS: usize = 500;
 pub const MAX_MEMBERS: usize = 256;
+pub const MAX_MODEL_MATCHERS: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ModelMatchMode { Exact, Prefix, Suffix, Contains }
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ModelMatcher {
+    pub mode: ModelMatchMode,
+    pub pattern: String,
+}
+
+impl ModelMatcher {
+    pub fn score(&self, model: &str) -> Option<(u8, usize, u8)> {
+        let pattern = self.pattern.to_ascii_lowercase();
+        let model = model.trim().to_ascii_lowercase();
+        let (matched, kind) = match self.mode {
+            ModelMatchMode::Exact => (model == pattern, 4),
+            ModelMatchMode::Prefix => (model.starts_with(&pattern), 3),
+            ModelMatchMode::Suffix => (model.ends_with(&pattern), 2),
+            ModelMatchMode::Contains => (model.contains(&pattern), 1),
+        };
+        (matched && !pattern.is_empty()).then_some((u8::from(self.mode == ModelMatchMode::Exact), pattern.chars().count(), kind))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MemberAccountScope { All, Selected }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -18,10 +48,18 @@ pub struct RoutingMember {
     pub included: bool,
     pub accounts: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_scope: Option<MemberAccountScope>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_accounts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_order_mode: Option<super::AccountOrderMode>,
 }
 
 impl RoutingMember {
+    pub fn account_scope(&self) -> MemberAccountScope {
+        self.account_scope.unwrap_or(MemberAccountScope::Selected)
+    }
+
     pub fn order_mode(&self) -> super::AccountOrderMode {
         self.account_order_mode.unwrap_or(super::AccountOrderMode::FollowGroup)
     }
@@ -35,6 +73,10 @@ pub struct RoutingGroup {
     pub model: String,
     #[serde(default)]
     pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owned_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matchers: Vec<ModelMatcher>,
     pub strategy: String,
     pub sticky: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -43,6 +85,13 @@ pub struct RoutingGroup {
 }
 
 impl RoutingGroup {
+    pub fn exact_aliases(&self) -> impl Iterator<Item = &str> {
+        self.matchers
+            .iter()
+            .filter(|matcher| matcher.mode == ModelMatchMode::Exact)
+            .map(|matcher| matcher.pattern.as_str())
+    }
+
     pub fn settings(&self, mut base: RoutingSettings) -> RoutingSettings {
         base.strategy = super::RouteStrategy::from_id(&self.strategy);
         base.sticky = super::StickyMode::from_id(&self.sticky);
@@ -81,6 +130,24 @@ pub fn validate(group: &RoutingGroup) -> Result<(), String> {
     if group.model.is_empty() || super::normalize_routing_model(&group.model)? != group.model {
         return Err("对外模型 ID 不能为空，请去掉首尾空格并使用小写英文字母".into());
     }
+    if let Some(owned_by) = group.owned_by.as_deref() {
+        let trimmed = owned_by.trim();
+        if trimmed.chars().count() > 64 || trimmed.chars().any(char::is_control) {
+            return Err("归属厂商不能超过 64 个字符或包含控制字符".into());
+        }
+    }
+    if group.matchers.len() > MAX_MODEL_MATCHERS {
+        return Err(format!("一个路由组最多允许 {MAX_MODEL_MATCHERS} 条模型匹配规则"));
+    }
+    let mut matchers = HashSet::new();
+    for matcher in &group.matchers {
+        if matcher.pattern.is_empty() || super::normalize_routing_model(&matcher.pattern)? != matcher.pattern {
+            return Err("匹配文本不能为空，请去掉首尾空格并使用小写英文字母".into());
+        }
+        if !matchers.insert((matcher.mode, &matcher.pattern)) {
+            return Err("模型匹配规则重复，请删除重复项".into());
+        }
+    }
     super::validate_routing_profile(&group.profile())?;
     if group.members.len() > MAX_MEMBERS { return Err(format!("一个路由组最多允许 {MAX_MEMBERS} 个成员")); }
     let mut ids = HashSet::new();
@@ -99,7 +166,13 @@ pub fn validate(group: &RoutingGroup) -> Result<(), String> {
         if unique.len() != member.accounts.len() || member.accounts.iter().any(|id| id.is_empty() || id.len() > 256 || id.chars().any(char::is_control)) {
             return Err("成员的参与账号为空、重复或格式不正确".into());
         }
-        count += member.accounts.len();
+        let unique_excluded: HashSet<_> = member.excluded_accounts.iter().collect();
+        if unique_excluded.len() != member.excluded_accounts.len()
+            || member.excluded_accounts.iter().any(|id| id.is_empty() || id.len() > 256 || id.chars().any(char::is_control))
+        {
+            return Err("成员的排除账号为空、重复或格式不正确".into());
+        }
+        count += member.accounts.len() + member.excluded_accounts.len();
     }
     if count > super::routing_profiles::MAX_ROUTING_ACCOUNTS { return Err("路由组的账号候选数量过多".into()); }
     Ok(())
@@ -110,6 +183,20 @@ pub(crate) fn from_value(value: Option<&Value>) -> BTreeMap<String, RoutingGroup
         let group: RoutingGroup = serde_json::from_value(raw.clone()).ok()?;
         (group.id == *id && validate(&group).is_ok()).then(|| (id.clone(), group))
     }).collect()
+}
+
+pub(crate) fn validate_matcher_conflicts(group: &RoutingGroup, groups: &BTreeMap<String, RoutingGroup>) -> Result<(), String> {
+    for known in groups.values().filter(|known| known.id != group.id) {
+        if known.matchers.iter().any(|matcher| matcher.mode == ModelMatchMode::Exact && matcher.pattern.eq_ignore_ascii_case(&group.model))
+            || group.matchers.iter().any(|matcher| matcher.mode == ModelMatchMode::Exact && matcher.pattern.eq_ignore_ascii_case(&known.model)) {
+            return Err("精确别名与其他路由组的对外模型 ID 冲突".into());
+        }
+        if group.matchers.iter().any(|matcher| known.matchers.iter().any(|other|
+            matcher.mode == other.mode && matcher.pattern.eq_ignore_ascii_case(&other.pattern))) {
+            return Err("相同的模型匹配规则已被其他路由组使用".into());
+        }
+    }
+    Ok(())
 }
 
 pub fn save(id: &str, group: Option<RoutingGroup>, expected: &str) -> Result<(), String> {
@@ -124,6 +211,7 @@ pub fn save(id: &str, group: Option<RoutingGroup>, expected: &str) -> Result<(),
         let old = profiles.groups.get(id);
         if revision(old) != expected { return Err("路由配置已在其他位置修改，请刷新后重试；草稿未丢失".to_string()); }
         if let Some(group) = &group {
+            validate_matcher_conflicts(group, &profiles.groups)?;
             if old.is_none() && profiles.groups.len() >= MAX_GROUPS { return Err("自定义路由组数量已达上限".into()); }
             if profiles.groups.values().any(|known| known.id != id && known.model.eq_ignore_ascii_case(&group.model))
                 || profiles.models.contains_key(&group.model)
@@ -143,4 +231,127 @@ pub fn save(id: &str, group: Option<RoutingGroup>, expected: &str) -> Result<(),
         *raw = json!(profiles);
         Ok(())
     }, || "路由配置落盘失败，未应用本次修改".to_string())
+}
+
+#[cfg(test)]
+mod model_match_tests {
+    use super::*;
+
+    fn group(matchers: Value) -> RoutingGroup {
+        serde_json::from_value(json!({ "id": "flash", "name": "Flash", "model": "flash-auto",
+            "strategy": "order", "sticky": "auto", "members": [], "matchers": matchers })).unwrap()
+    }
+
+    #[test]
+    fn model_match_modes_respect_boundaries_and_case() {
+        for (mode, yes, no) in [
+            (ModelMatchMode::Exact, "DEEPSEEK-V4.1-FLASH", "deepseek-v4.1-flash-1017"),
+            (ModelMatchMode::Prefix, "deepseek-v4.1-flash-1017", "vendor/deepseek-v4.1-flash"),
+            (ModelMatchMode::Suffix, "vendor/deepseek-v4.1-flash", "deepseek-v4.1-flash-1017"),
+            (ModelMatchMode::Contains, "vendor/deepseek-v4.1-flash-1017", "deepseek-v4.1-pro"),
+        ] {
+            let matcher = ModelMatcher { mode, pattern: "deepseek-v4.1-flash".into() };
+            assert!(matcher.score(yes).is_some(), "{mode:?}");
+            assert!(matcher.score(no).is_none(), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn model_match_rules_reject_empty_duplicate_and_oversized_values() {
+        for matchers in [json!([{"mode":"contains","pattern":""}]),
+            json!([{"mode":"exact","pattern":"x"},{"mode":"exact","pattern":"x"}]),
+            json!([{"mode":"prefix","pattern":"deepseek\n"}]),
+            json!([{"mode":"suffix","pattern":"x".repeat(257)}]),
+            json!(vec![json!({"mode":"contains","pattern":"deepseek"}); MAX_MODEL_MATCHERS + 1])] {
+            assert!(validate(&group(matchers)).is_err());
+        }
+        assert!(validate(&group(json!([{"mode":"contains","pattern":"deepseek-v4.1-flash"}]))).is_ok());
+    }
+
+    #[test]
+    fn model_match_conflicts_do_not_silently_move_aliases_between_groups() {
+        let known = group(json!([{"mode":"exact","pattern":"flash-alias"}]));
+        let groups = BTreeMap::from([(known.id.clone(), known)]);
+        let mut other = group(json!([{"mode":"exact","pattern":"flash-alias"}]));
+        other.id = "other".into();
+        other.model = "other-auto".into();
+        assert!(validate_matcher_conflicts(&other, &groups).is_err());
+        other.matchers[0].pattern = "flash-auto".into();
+        assert!(validate_matcher_conflicts(&other, &groups).is_err());
+        other.matchers.clear();
+        other.model = "flash-alias".into();
+        assert!(validate_matcher_conflicts(&other, &groups).is_err());
+        other.model = "other-auto".into();
+        assert!(validate_matcher_conflicts(&other, &groups).is_ok());
+    }
+
+    #[test]
+    fn model_match_legacy_groups_keep_their_revision() {
+        let mut raw = json!({ "id": "flash", "name": "Flash", "model": "flash-auto", "description": "",
+            "strategy": "order", "sticky": "auto", "members": [] });
+        let legacy: RoutingGroup = serde_json::from_value(raw.clone()).unwrap();
+        assert!(legacy.matchers.is_empty());
+        assert!(serde_json::to_value(&legacy).unwrap().get("matchers").is_none());
+        let original_revision = revision(Some(&legacy));
+        raw["matchers"] = json!([]);
+        assert_eq!(revision(Some(&serde_json::from_value(raw).unwrap())), original_revision);
+    }
+
+    #[test]
+    fn member_account_scope_and_excluded_accounts_roundtrip_and_validate() {
+        let valid: RoutingGroup = serde_json::from_value(json!({
+            "id": "flash",
+            "name": "Flash",
+            "model": "flash-auto",
+            "strategy": "order",
+            "sticky": "auto",
+            "members": [{
+                "id": "m1",
+                "provider": "demo",
+                "model": "demo-model",
+                "included": true,
+                "accounts": [],
+                "accountScope": "all",
+                "excludedAccounts": ["a1", "a2"]
+            }]
+        })).unwrap();
+        assert_eq!(valid.members[0].account_scope(), MemberAccountScope::All);
+        assert!(validate(&valid).is_ok());
+
+        let dup_excluded: RoutingGroup = serde_json::from_value(json!({
+            "id": "flash",
+            "name": "Flash",
+            "model": "flash-auto",
+            "strategy": "order",
+            "sticky": "auto",
+            "members": [{
+                "id": "m1",
+                "provider": "demo",
+                "model": "demo-model",
+                "included": true,
+                "accounts": [],
+                "accountScope": "all",
+                "excludedAccounts": ["a1", "a1"]
+            }]
+        })).unwrap();
+        assert!(validate(&dup_excluded).is_err());
+
+        let legacy: RoutingGroup = serde_json::from_value(json!({
+            "id": "flash",
+            "name": "Flash",
+            "model": "flash-auto",
+            "strategy": "order",
+            "sticky": "auto",
+            "members": [{
+                "id": "m1",
+                "provider": "demo",
+                "model": "demo-model",
+                "included": true,
+                "accounts": ["a1"]
+            }]
+        })).unwrap();
+        assert_eq!(legacy.members[0].account_scope(), MemberAccountScope::Selected);
+        assert!(legacy.members[0].excluded_accounts.is_empty());
+        assert!(validate(&legacy).is_ok());
+    }
 }

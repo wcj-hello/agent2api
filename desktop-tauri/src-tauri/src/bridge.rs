@@ -235,6 +235,7 @@ const BRIDGE_JS: &str = r#"
     saveAssistantImage: id => invoke('save_assistant_image', { id: String(id || '') }),
     saveToolImage: id => invoke('save_tool_image', { id: String(id || '') }),
     saveModelTestImage: id => invoke('save_model_test_image', { id: String(id || '') }),
+    saveBase64File: (filename, contentBase64) => invoke('save_base64_file', { filename: String(filename || ''), contentBase64: String(contentBase64 || '') }),
 
     // ── 会话 ──
     getState: query => call('GET', '/api/session' + toQuery({
@@ -403,11 +404,14 @@ const BRIDGE_JS: &str = r#"
     getTitleRoutes: () => call('GET', '/api/models/title-routes'),
     saveTitleRoutes: payload => call('PUT', '/api/models/title-routes', payload),
     setModelState: payload => call('POST', '/api/models/state', payload),
-    addModelMapping: (alias, target, provider, reasoning, enabled, create) => call('POST', '/api/models/mappings', {
+    setModelStatesBatch: payload => call('POST', '/api/models/state/batch', payload),
+    setAutoEnableNewModels: enabled => call('POST', '/api/models/auto-enable', { autoEnableNewModels: Boolean(enabled) }),
+    addModelMapping: (alias, target, provider, reasoning, enabled, create, ownedBy) => call('POST', '/api/models/mappings', {
       alias, target, provider,
       ...(reasoning === undefined ? {} : { reasoning }),
       ...(enabled === undefined ? {} : { enabled }),
       ...(create === undefined ? {} : { create }),
+      ...(ownedBy === undefined ? {} : { ownedBy }),
     }),
     removeModelMapping: (alias, target, provider) => call('POST', '/api/models/mappings/remove', { alias, target, provider }),
     // 自定义模型（手动登记上游目录里没有的模型）。「移除」而不是「隐藏」——
@@ -437,12 +441,16 @@ const BRIDGE_JS: &str = r#"
     refreshFingerprintBank: () => call('POST', '/api/models/fingerprint/refresh', {}),
     generateFingerprintChallenges: payload => call('POST', '/api/models/fingerprint/challenges', payload || {}),
     analyzeFingerprint: payload => call('POST', '/api/models/fingerprint/analyze', payload || {}),
+    getFingerprintRecords: () => call('GET', '/api/models/fingerprint/records'),
+    saveFingerprintRecord: payload => call('POST', '/api/models/fingerprint/records', payload || {}),
+    deleteFingerprintRecord: payload => call('POST', '/api/models/fingerprint/records/delete', payload || {}),
 
     // ── 网关 API Key（多把）──
     getKeys: () => call('GET', '/api/keys'),
     createKey: payload => call('POST', '/api/keys', payload || {}),
     updateKey: (id, patch) => call('PATCH', '/api/keys/' + encodeURIComponent(id), patch),
     deleteKey: id => call('DELETE', '/api/keys/' + encodeURIComponent(id)),
+    cloneKey: id => call('POST', '/api/keys/' + encodeURIComponent(id) + '/clone', {}),
     resetKeyUsage: id => call('POST', '/api/keys/' + encodeURIComponent(id) + '/reset-usage', {}),
 
     // ── 多账号 ──
@@ -452,6 +460,8 @@ const BRIDGE_JS: &str = r#"
     getAccount: id => call('GET', '/api/accounts/' + encodeURIComponent(id)),
     getAccountSorting: () => call('GET', '/api/accounts/sorting'),
     saveAccountSorting: payload => call('PUT', '/api/accounts/sorting', payload || {}),
+    getProviderGroups: () => call('GET', '/api/accounts/provider-groups'),
+    saveProviderGroups: payload => call('PUT', '/api/accounts/provider-groups', payload || {}),
     // switchAccount 仅把账号移到全局队列第一位，不改变启用状态
     switchAccount: id => call('POST', '/api/accounts/current', { id }),
     refreshAccountToken: id => call('POST', '/api/accounts/refresh', id ? { id } : {}),
@@ -472,19 +482,24 @@ const BRIDGE_JS: &str = r#"
     clearRateLimits: (id, model, includeProvider) =>
       call('POST', '/api/accounts/' + encodeURIComponent(id) + '/rate-limits/clear',
         model ? { model } : { includeProvider: includeProvider === true }),
+    // 按需查看单账号明文凭证（高敏操作，需二次确认/密码校验）
+    revealAccountCredentials: (id, payload) =>
+      call('POST', '/api/accounts/' + encodeURIComponent(id) + '/reveal-credentials', payload || {}),
     // ── 账号路由（策略 / 粘性 / 退避 / 垫底 / 熔断 + 队列可见化）──
     getRoutingErrors: () => call('GET', '/api/routing/errors'),
     saveRoutingErrors: payload => call('PUT', '/api/routing/errors', payload),
     getRoutingParallel: () => call('GET', '/api/routing/parallel'),
     saveRoutingParallel: payload => call('PUT', '/api/routing/parallel', payload),
     getRoutingConfig: () => call('GET', '/api/routing'),
-    getRoutingWorkspace: model => call('GET', '/api/routing/workspace' + toQuery({ model })),
+    getRoutingWorkspace: (model, options) => call('GET', '/api/routing/workspace' + toQuery({ model, rev: options && options.rev })),
     saveRoutingProfile: payload => call('PUT', '/api/routing/profile', payload || {}),
     getRoutingGroups: () => call('GET', '/api/routing/groups'),
     saveRoutingGroup: payload => call('PUT', '/api/routing/groups', payload),
     previewRouting: payload => call('POST', '/api/routing/preview', payload),
     getRoutingSticky: model => call('GET', '/api/routing/sticky' + toQuery({ model })),
     clearRoutingSticky: payload => call('POST', '/api/routing/sticky/clear', payload || {}),
+    getRoutingStickyCandidates: id => call('GET', '/api/routing/sticky/candidates' + toQuery({ id })),
+    rebindRoutingSticky: payload => call('POST', '/api/routing/sticky/rebind', payload || {}),
     getRoutingReplays: query => call('GET', '/api/routing/replays' + toQuery(query)),
     getRoutingFlow: query => call('GET', '/api/routing/flow' + toQuery(query)),
     getRoutingTrace: query => call('GET', '/api/routing/trace' + toQuery(query)),
@@ -565,6 +580,8 @@ const BRIDGE_JS: &str = r#"
     getClientLocalDirectStatus: () => call('GET', '/api/agents/client-local-direct'),
     saveClientLocalDirectSettings: payload => call('PUT', '/api/agents/client-local-direct', payload || {}),
     syncClientLocalDirect: payload => call('POST', '/api/agents/client-local-direct/sync', payload || {}),
+    renameClientLocalDirectDevice: payload => call('PUT', '/api/agents/client-local-direct/device-name', payload || {}),
+    getClientDeviceIdentity: () => call('GET', '/api/client-collectors/device'),
 
     // ── 代理池（「网络代理」页）──
     // 与 `server/src/web_shim.rs` 的同名方法成对存在（那个文件是 headless
@@ -592,7 +609,10 @@ const BRIDGE_JS: &str = r#"
     createClientProxyPoolItem: payload => call('POST', '/api/client-proxies/pool', payload || {}),
     updateClientProxyPoolItem: payload => call('POST', '/api/client-proxies/pool/update', payload || {}),
     setClientProxyPoolItemEnabled: payload => call('POST', '/api/client-proxies/pool/enable', payload || {}),
-    removeClientProxyPoolItem: id => call('POST', '/api/client-proxies/pool/remove', { id: String(id || '') }),
+    removeClientProxyPoolItem: (id, options) => call('POST', '/api/client-proxies/pool/remove', {
+      id: String(id || ''),
+      ...(options && options.resetUpdateProxy === true ? { resetUpdateProxy: true } : {}),
+    }),
     testClientProxyPoolItem: id => call('POST', '/api/client-proxies/pool/test', { id: String(id || '') }),
     syncClashToClientProxyPool: () => call('POST', '/api/client-proxies/pool/sync-clash', {}),
     testClientProxy: payload => {
@@ -609,6 +629,8 @@ const BRIDGE_JS: &str = r#"
     pickFolder: defaultDir => invoke('pick_folder', { defaultDir: defaultDir == null ? null : String(defaultDir) }),
     pickAgentConfigFile: defaultPath => invoke('pick_agent_config_file', { defaultPath: defaultPath == null ? null : String(defaultPath) }),
     pickDesktopClient: defaultPath => invoke('pick_desktop_client', { defaultPath: defaultPath == null ? null : String(defaultPath) }),
+    pickBunExecutable: defaultPath => invoke('pick_bun_executable', { defaultPath: defaultPath == null ? null : String(defaultPath) }),
+    readLocalDesktopCredentials: provider => invoke('read_local_desktop_credentials', { provider: String(provider || '') }),
 
     // ── 积分 / 签到 ──
     getUsage: () => call('GET', '/api/usage'),
@@ -635,7 +657,16 @@ const BRIDGE_JS: &str = r#"
     // 逐账号活跃连接数 `{counts: {id: n}}`（只含非零项，缺失即 0）。
     // 账号页「连接数」列 2 秒轮询它 —— 后端是进程内计数，这条请求很轻。
     getAccountConnections: () => call('GET', '/api/accounts/connections'),
-    checkinAllAccounts: id => call('POST', '/api/accounts/checkin', id ? { id } : {}),
+    checkinAllAccounts: arg => call(
+      'POST',
+      '/api/accounts/checkin',
+      typeof arg === 'string' ? { id: arg } : (arg && typeof arg === 'object' ? arg : {}),
+    ),
+    // 叫停正在跑的手动批量签到；回 `{ cancelled }`。
+    stopCheckinAll: () => call('POST', '/api/accounts/checkin/cancel', {}),
+    // 起一轮后台的手动批量签到（立刻回状态，不等跑完）与它的状态（进度 / 结果）。
+    startCheckinAll: arg => call('POST', '/api/accounts/checkin/start', arg && typeof arg === 'object' ? arg : {}),
+    getCheckinStatus: () => call('GET', '/api/accounts/checkin/status'),
     getCampaignRewards: id =>
       call('GET', '/api/accounts/' + encodeURIComponent(String(id || '')) + '/campaigns'),
     claimCampaignReward: (id, campaignId) =>
@@ -844,6 +875,8 @@ const BRIDGE_JS: &str = r#"
     // 最近一次「检查更新」的结果（定时任务写入；app.js 轮询它亮侧栏徽标）
     getUpdateStatus: () => call('GET', '/api/update/status'),
     getAdvertisements: () => call('GET', '/api/advertisements'),
+    getActiveVoucher: () => call('GET', '/api/vouchers/active'),
+    claimVoucher: (campaignId) => call('POST', '/api/vouchers/claim', { campaignId: campaignId || '' }),
     // 「软件更新」的出网线路：null = 直连。更新面板「检查更新」左侧的下拉读写
     // （检查与下载安装包都走它，后端出口候选的第一优先级）
     getUpdateProxy: () => call('GET', '/api/update/proxy'),
@@ -879,6 +912,16 @@ const BRIDGE_JS: &str = r#"
       stable: typeof payload?.stable === 'boolean' ? payload.stable : null,
       beta: typeof payload?.beta === 'boolean' ? payload.beta : null,
     }),
+    getClientUpdateSchedule: () => invoke('client_update_get_schedule'),
+    setClientUpdateSchedule: payload => invoke('client_update_set_schedule', {
+      enabled: typeof payload?.enabled === 'boolean' ? payload.enabled : null,
+      interval: typeof payload?.interval === 'number' ? payload.interval : null,
+    }),
+    getClientUpdateProxy: () => invoke('client_update_get_proxy'),
+    setClientUpdateProxy: payload => invoke('client_update_set_proxy', {
+      proxy: payload && Object.prototype.hasOwnProperty.call(payload, 'proxy') ? payload.proxy : null,
+    }),
+    onClientUpdateStatus: callback => on('client-update-status', callback),
     downloadClientUpdate: payload => invoke('client_update_download', {
       url: String((payload && payload.url) || ''),
       name: (payload && payload.name) ? String(payload.name) : null,
@@ -935,6 +978,10 @@ const BRIDGE_JS: &str = r#"
     getCors: () => call('GET', '/api/cors'),
     saveCors: enabled => call('PUT', '/api/cors', { corsEnabled: enabled === true }),
 
+    // ── 额度快照只读接口（GET /v1/quota，默认关）──
+    getQuotaApi: () => call('GET', '/api/quota'),
+    saveQuotaApi: enabled => call('PUT', '/api/quota', { quotaApiEnabled: enabled === true }),
+
     // ── 机器人校验（两端各一个开关）与面板账户（设置页「账户」分类）──
     // 与 web_shim.rs 的同名方法逐字同形。此前这组只存在于网页桥：桌面端
     // 读不到 `getCaptchaSetting`，设置页那张开关一直是置灰的（这也是它后来
@@ -957,6 +1004,27 @@ const BRIDGE_JS: &str = r#"
         oldPassword: String(oldPassword || ''),
         newPassword: String(newPassword || ''),
       }),
+    changePanelUsername: (currentPassword, newUsername) =>
+      call('POST', '/api/panel/change-username', {
+        currentPassword: String(currentPassword || ''),
+        newUsername: String(newUsername || ''),
+      }),
+    getIpBlacklist: () => call('GET', '/api/panel/ip-blacklist'),
+    saveIpBlacklistSettings: payload =>
+      call('PUT', '/api/panel/ip-blacklist/settings', payload || {}),
+    banIpAddress: payload => call('POST', '/api/panel/ip-blacklist/ban', payload || {}),
+    unbanIpAddress: ip => call('POST', '/api/panel/ip-blacklist/unban', { ip: String(ip || '') }),
+    clearIpBlacklist: () => call('POST', '/api/panel/ip-blacklist/clear', {}),
+    getIpWhitelist: () => call('GET', '/api/panel/ip-whitelist'),
+    saveIpWhitelistSettings: payload =>
+      call('PUT', '/api/panel/ip-whitelist/settings', payload || {}),
+    addIpWhitelistEntry: payload => call('POST', '/api/panel/ip-whitelist/add', payload || {}),
+    removeIpWhitelistEntry: cidr =>
+      call('POST', '/api/panel/ip-whitelist/remove', { cidr: String(cidr || '') }),
+    clearIpWhitelist: () => call('POST', '/api/panel/ip-whitelist/clear', {}),
+    getApiKeyManagement: () => call('GET', '/api/panel/api-key-management'),
+    saveApiKeyManagement: allow =>
+      call('PUT', '/api/panel/api-key-management', { allowApiKeyManagement: allow === true }),
 
     // ── models.dev 模型元数据（能力位与逐模型思考档位）──
     // 与 web_shim.rs 的同名方法逐字同形（桌面壳走 Tauri IPC，网页端走同源
@@ -1030,6 +1098,7 @@ const BRIDGE_JS: &str = r#"
       apiKey: options && options.apiKey,
       client: options && options.client,
       origin: options && options.origin,
+      view: options && options.view,
     })),
     // 积分报表（按账号 × 天的实测积分消耗）。档位与 dates 的口径同上；
     // 没有 apiKey / client / origin —— 积分按账号扣，快照里没有「哪把 Key 发的」
@@ -1109,6 +1178,10 @@ const BRIDGE_JS: &str = r#"
     getImageCompress: () => call('GET', '/api/image-compress'),
     saveImageCompress: patch => call('PUT', '/api/image-compress', patch),
 
+    // ── Claude Code Auto mode 服务器端安全检查（设置页「网关 → Claude Code 自动模式安全检查」）──
+    getSafeguards: () => call('GET', '/api/safeguards'),
+    saveSafeguards: patch => call('PUT', '/api/safeguards', patch),
+
     // ── 余额自动查询调度策略（设置页「网关 → 余额自动查询调度」与账号页快捷弹窗）──
     getUsageSchedule: () => call('GET', '/api/usage-schedule'),
     saveUsageSchedule: patch => call('PUT', '/api/usage-schedule', patch),
@@ -1122,7 +1195,7 @@ const BRIDGE_JS: &str = r#"
     // ── 调试模式（设置页「通用 → 调试模式」）──
     // 开关存配置（debugMode）：开启后转发层把上游原始报文（凭据类头已脱敏）
     // 落到统一库的 debug_traffic 表，请求日志页的「详情」列据此展示。
-    getDebug: () => call('GET', '/api/debug'),
+    getDebug: options => call('GET', options && options.lightweight ? '/api/debug?view=switch' : '/api/debug'),
     saveDebug: enabled => call('PUT', '/api/debug', { debugMode: enabled }),
     // 按 id 取一条请求的原始报文（列表接口不返回报文，见后端 debug_api 的模块头）。
     // 找不到时后端给 404，前端据此显示「该请求没有保存原始报文」。
@@ -1142,6 +1215,16 @@ const BRIDGE_JS: &str = r#"
       label: window.__TAURI_INTERNALS__.metadata.currentWebview.label,
     }, callback),
     takeTrayUpdateCheck: () => invoke('take_update_check_request'),
+    // 网页深链接导入（agent2api://）：先订阅通知，订阅就绪后自动拉取冷启动或重建前的待确认队列。
+    onDeepLinkImport: callback => on('deep-link:import', callback, {
+      kind: 'WebviewWindow',
+      label: window.__TAURI_INTERNALS__.metadata.currentWebview.label,
+    }, callback),
+    takeDeepLinkImports: () => invoke('take_deep_link_imports'),
+    onFloatIslandNavigate: callback => on('float-island-navigate', callback, {
+      kind: 'WebviewWindow',
+      label: window.__TAURI_INTERNALS__.metadata.currentWebview.label,
+    }),
 
     // ── 本壳特有：后端就绪状态与端口冲突处置（界面可选使用） ──
     // 后端返回 { ready, phase, port, portFromEnv, failure }：failure 为 null 表示
@@ -1287,6 +1370,9 @@ const BRIDGE_JS: &str = r#"
     getModelPricing: () => call('GET', '/api/model-pricing'),
     saveModelPricing: payload => call('PUT', '/api/model-pricing', payload || {}),
     refreshFxRate: () => call('POST', '/api/model-pricing/fx/refresh', {}),
+
+    // ── 设置页一次取齐配置 ──
+    getSettingsBootstrap: () => call('GET', '/api/settings/bootstrap'),
   };
   if (target) {
     const api = window.workbuddyDesktop;

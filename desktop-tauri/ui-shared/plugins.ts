@@ -24,6 +24,7 @@ export type PackSummary = {
   supportState?: 'supported' | 'legacy_unsupported'
   requiredVersion?: string | null
   updateRequired?: boolean
+  upgradeAppRequired?: boolean
   compatibilityError?: string | null
   unavailableReason?: string | null
   enabled: boolean
@@ -77,6 +78,13 @@ export type StorePlugin = {
   repository?: string | null
   origins?: string[]
   requires?: string[]
+  abi?: number | null
+  minAppVersion?: string | null
+  hostCompatible?: boolean
+  upgradeAppRequired?: boolean
+  missingCapabilities?: string[]
+  compatibilityReason?: string | null
+  latestIncompatibleVersion?: string | null
   verified?: boolean
   sourceKind?: 'official' | 'community_wasm' | 'custom_source'
   sourceId?: string | null
@@ -158,6 +166,10 @@ export type ThirdPartyPrepareResult = {
     permissionsExpanded: boolean
     repository?: string | null
     homepage?: string | null
+    releaseNotes?: string | null
+    releasePage?: string | null
+    publishedAt?: string | null
+    prerelease?: boolean
   }
 }
 
@@ -199,6 +211,12 @@ export type PluginUpdate = {
   reason: string | null
   error: boolean
   catalogError?: boolean
+  hostCompatible?: boolean
+  upgradeAppRequired?: boolean
+  missingCapabilities?: string[]
+  minAppVersion?: string | null
+  compatibilityReason?: string | null
+  latestIncompatibleVersion?: string | null
   sourceKind?: 'official' | 'community_wasm' | 'custom_source'
   sourceId?: string | null
   repository?: string | null
@@ -274,7 +292,10 @@ export type ScriptPackage = ScriptCatalogInfo & {
   version: string
   icon?: string | null
   source?: { kind: 'github'; repository: string; ref: string; commit: string; sha256: string }
-    | { kind: 'magpie'; file: string; integrity: string } | { kind: 'local'; path: string } | null
+    | { kind: 'magpie'; file: string; integrity: string }
+    | { kind: 'local'; path: string }
+    | { kind: 'uploaded'; filename: string; sha256: string }
+    | null
   enabled: boolean
   installedAt: number
   error?: string | null
@@ -334,8 +355,32 @@ export type ScriptUpdatesState = {
   updates: ScriptUpdate[]
 }
 
+export type ScriptBunMode = 'managed' | 'system' | 'custom'
+export type ScriptBunEffectiveSource = 'env' | ScriptBunMode
+
+export type ScriptRuntimeState = {
+  version: string
+  detectedVersion?: string
+  minVersion?: string
+  managedVersion?: string
+  mode?: ScriptBunMode
+  customPath?: string
+  effectiveSource?: ScriptBunEffectiveSource
+  envVar?: string
+  envPath?: string
+  detectedSystemPath?: string
+  installed: boolean
+  managedInstalled?: boolean
+  managedPath?: string
+  path?: string
+  downloaded?: boolean
+  activePath?: string
+  activeRunning?: boolean
+  error?: string | null
+}
+
 export type ScriptPluginsState = {
-  runtime: { version: string; installed: boolean; path?: string; error?: string | null }
+  runtime: ScriptRuntimeState
   packages: ScriptPackage[]
   operation: ScriptOperation
   identities?: Record<string, ScriptIdentityRecord>
@@ -351,6 +396,7 @@ export type ScriptPluginsState = {
     githubCheckedAt: number
     marketError?: string | null
     githubError?: string | null
+    catalogWarning?: string | null
     marketRetryAt?: number
     githubRetryAt?: number
     githubMissing?: number
@@ -390,6 +436,7 @@ export type PluginsPayload = {
   capacity?: import('./runtime-capacity').CapacitySnapshot
   supportsPackPreview?: boolean
   maxPackBytes?: number
+  maxScriptPackBytes?: number
   accountCounts?: Record<string, number>
   hiddenAccounts?: HiddenAccountsSummary
   startup?: PluginStartupSnapshot
@@ -463,6 +510,24 @@ export function pluginInstallFailure(operation: PluginOperation, t: PluginTransl
 
 type PluginTranslate = (key: string, params?: Record<string, string | number>) => string
 
+/** 格式化脚本插件 Bun 运行时徽标：区分托管下载、环境变量、系统本机与自定义路径。 */
+export function formatBunRuntimeBadge(runtime: ScriptRuntimeState, t: PluginTranslate): string {
+  const source = runtime.effectiveSource || 'managed'
+  const detected = runtime.detectedVersion?.trim()
+  if (source === 'env') {
+    return detected ? `Bun ${detected} · ${t('环境变量')}` : `Bun · ${t('环境变量')}`
+  }
+  if (source === 'system') {
+    if (!runtime.installed) return `Bun · ${t('系统未检测到')}`
+    return detected ? `Bun ${detected} · ${t('系统已安装')}` : `Bun · ${t('系统已安装')}`
+  }
+  if (source === 'custom') {
+    if (!runtime.installed) return `Bun · ${t('路径无效')}`
+    return detected ? `Bun ${detected} · ${t('自定义路径')}` : `Bun · ${t('自定义路径')}`
+  }
+  return `Bun ${runtime.version} · ${runtime.installed ? t('已下载') : t('按需下载')}`
+}
+
 /** 解析插件包的界面展示名（优先用本地化译文，无名时回落包 id）。 */
 export function pluginPackName(id: string, name: string | null | undefined, t: PluginTranslate): string {
   if (id === 'agent2api-providers') return t('提供商增强')
@@ -499,4 +564,39 @@ export function pluginOperationNotice(
       : t('插件包「{name}」已安装', { name }),
     kind: 'ok',
   }
+}
+
+export type ExportedPluginZip = {
+  filename: string
+  zipBase64: string
+  size?: number
+}
+
+/** 将后端返回的 base64 ZIP 内容保存落盘：桌面端优先走系统保存对话框，网页端挂 DOM 并在延迟后释放 Blob URL。返回 false 表示用户取消。 */
+export async function downloadZipBase64(filename: string, zipBase64: string): Promise<boolean> {
+  const bridge = (window as unknown as {
+    workbuddyDesktop?: {
+      saveBase64File?: (name: string, contentBase64: string) => Promise<{ saved?: boolean; canceled?: boolean } | null | undefined>
+    }
+  }).workbuddyDesktop
+  if (typeof bridge?.saveBase64File === 'function') {
+    const result = await bridge.saveBase64File(filename, zipBase64)
+    return result?.canceled !== true
+  }
+  const binary = atob(zipBase64)
+  const bytes = new Uint8Array(binary.length)
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i)
+  }
+  const blob = new Blob([bytes], { type: 'application/zip' })
+  const url = URL.createObjectURL(blob)
+  const anchor = document.createElement('a')
+  anchor.href = url
+  anchor.download = filename
+  anchor.style.display = 'none'
+  document.body.appendChild(anchor)
+  anchor.click()
+  anchor.remove()
+  window.setTimeout(() => URL.revokeObjectURL(url), 10_000)
+  return true
 }

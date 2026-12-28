@@ -112,7 +112,9 @@ impl Host {
             if !runtime.shared.options.allows("accounts.cas.v1") && provider.capabilities.chat {
                 return Err("Wasm 对话必须声明受控账号访问能力".into());
             }
-            runtime.shared.system_proxy_when_unset.store(provider.capabilities.system_proxy_when_unset, Ordering::Release);
+            // 账号设置已明确区分「系统代理」（缺省/null）与「直连」（source=direct）；
+            // 未配独立代理时默认跟随系统代理，由 proxy_override=true 显式控制直连。
+            runtime.shared.system_proxy_when_unset.store(true, Ordering::Release);
             Ok((providers, settings, error_rules, usage_policies, runtime))
         }.await;
         match result {
@@ -311,9 +313,7 @@ impl Host {
             params["flow"] = json!(call.flow());
             params["proxy"] = call.proxy();
             params["proxy_override"] = json!(call.proxy_overridden());
-            if let Some(payload) = params["payload"].as_object_mut() {
-                for key in ["flow", "device"] { payload.remove(key); }
-            }
+            strip_sms_payload_reserved(&mut params["payload"]);
             if let Some(fields) = params.as_object_mut() { fields.remove("device"); }
             if runtime.shared.options.allows("login.device.v1") {
                 params["device"] = crate::server::core::login::sms::device();
@@ -338,7 +338,13 @@ impl Host {
             if runtime.shared.options.allows("login.callback.v1") {
                 let port = super::super::bootstrap::loopback_port();
                 if port == 0 { return Err(super::error("网关本机回调端口尚未就绪")); }
-                params["callback_url"] = json!(format!("http://127.0.0.1:{port}/api/session/login/wasm-callback"));
+                let origin = format!("http://127.0.0.1:{port}");
+                let flow_id = params["flow"].as_str().unwrap_or("").to_string();
+                params["callback_origin"] = json!(origin);
+                params["callback_url"] = json!(format!("{origin}/api/session/login/wasm-callback"));
+                if !flow_id.is_empty() {
+                    params["callback_url_with_flow"] = json!(format!("{origin}/api/session/login/wasm-callback/{flow_id}"));
+                }
             }
         }
         let flow = params["flow"].as_str().unwrap_or("").to_string();
@@ -358,7 +364,9 @@ impl Host {
             let url = url::Url::parse(raw).or_else(|_| url::Url::parse(&format!("http://127.0.0.1{}", raw)))
                 .map_err(|_| super::error("登录回调地址无效"))?;
             let states: Vec<_> = url.query_pairs().filter(|(key, _)| key == "state").map(|(_, value)| value.into_owned()).collect();
-            if states.len() != 1 || states[0] != flow { return Err(super::error("登录回调不属于当前流程")); }
+            let query_matches = states.len() == 1 && states[0] == flow;
+            let path_matches = !flow.is_empty() && url.path() == format!("/api/session/login/wasm-callback/{flow}");
+            if !query_matches && !path_matches { return Err(super::error("登录回调不属于当前流程")); }
         }
         if method == "login.submit" { runtime.shared.interactions.check(&flow, &params)?; }
         let proxy = params.get("proxy").cloned().unwrap_or(Value::Null);
@@ -388,10 +396,15 @@ impl Host {
             return Err(proto::WireError::with_code("插件未声明人机验证能力", "forbidden"));
         }
         if sms_captcha && result["challenge"]["type"] == "alicom4"
-            && (runtime.shared.options.provider != "codar"
-                || !runtime.shared.options.allows("login.sms.alicom4.v1"))
+            && !(runtime.shared.options.allows("login.sms.alicom4.v1")
+                || runtime.shared.options.allows("login.captcha.alicom4.v1"))
         {
             return Err(proto::WireError::with_code("插件未声明人机验证能力", "forbidden"));
+        }
+        if sms_captcha && result["challenge"]["type"] == "aliyun"
+            && !runtime.shared.options.allows("login.captcha.aliyun.v1")
+        {
+            return Err(proto::WireError::with_code("插件未声明阿里云人机验证能力", "forbidden"));
         }
         if sms_captcha && result["challenge"]["type"] == "external" {
             runtime.shared.options.check_url(result["challenge"]["url"].as_str().unwrap_or(""), false)?;
@@ -528,5 +541,44 @@ impl Host {
         if let Some(sink) = streams.get(&id) {
             sink.credit.add_permits(count.min(512 * 1024 - sink.credit.available_permits().min(512 * 1024)));
         }
+    }
+}
+
+fn strip_sms_payload_reserved(payload: &mut Value) {
+    if let Some(fields) = payload.as_object_mut() {
+        for key in ["flow", "device", "proxy", "proxy_override"] {
+            fields.remove(key);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sms_payload_strips_proxy_and_host_reserved_fields() {
+        let mut payload = json!({
+            "methodIndex": 0,
+            "phone": "13800138000",
+            "countryCode": "",
+            "ticket": null,
+            "captcha": null,
+            "flow": "sms_injected",
+            "device": { "name": "spoofed" },
+            "proxy": "http://127.0.0.1:7890",
+            "proxy_override": true
+        });
+        strip_sms_payload_reserved(&mut payload);
+        let fields = payload.as_object().expect("payload should remain an object");
+        assert!(!fields.contains_key("flow"));
+        assert!(!fields.contains_key("device"));
+        assert!(!fields.contains_key("proxy"));
+        assert!(!fields.contains_key("proxy_override"));
+        assert_eq!(fields.get("methodIndex"), Some(&json!(0)));
+        assert_eq!(fields.get("phone"), Some(&json!("13800138000")));
+        assert_eq!(fields.get("countryCode"), Some(&json!("")));
+        assert!(fields.contains_key("ticket"));
+        assert!(fields.contains_key("captcha"));
     }
 }
